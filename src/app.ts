@@ -28,6 +28,7 @@ export interface AppOptions {
   venues?: { prisma: PrismaClient; accessSecret: string; storage?: VenueStorage; allowPendingVendorPublish?: boolean };
   bookings?: {
     prisma: PrismaClient; accessSecret: string;
+    realtime?: RealtimeHub;
     onlineProvider: { provider: 'SAFEPAY' | 'DEVELOPMENT_MOCK'; environment: 'SANDBOX' | 'DEVELOPMENT' };
   };
   payments?: { prisma: PrismaClient; accessSecret: string; gateway: PaymentGateway; storage?: PaymentReceiptStorage; nodeEnv: 'development' | 'test' | 'production' };

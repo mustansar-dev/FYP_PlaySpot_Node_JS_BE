@@ -29,7 +29,7 @@ export async function sendMessage(prisma: PrismaClient, realtime: RealtimeHub, c
     const notifications = await Promise.all(recipients.map(member => tx.notification.create({
       data: {
         userId: member.userId, type: 'CHAT', title: notificationTitle,
-        body: `${message.sender.name} sent a message.`,
+        body: `${message.sender.name} sent a message: ${message.body.slice(0, 850)}`,
         payload: {
           conversationId, messageId: message.id,
           ...(conversation.kind === 'GAME_ROOM' && conversation.gameRoom ? { gameRoomId: conversation.gameRoom.id } : {}),

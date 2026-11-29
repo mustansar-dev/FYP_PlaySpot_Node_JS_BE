@@ -9,7 +9,12 @@ const listSchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(50).default(20),
 });
-const readAllSchema = z.object({ conversationId: z.string().uuid().optional() }).strict();
+const readAllSchema = z.object({
+  conversationId: z.string().uuid().optional(),
+  category: z.enum(['UPDATES', 'CHATS']).optional(),
+}).strict().refine(value => !(value.conversationId && value.category), {
+  path: ['category'], message: 'Choose a notification category or one conversation, not both.',
+});
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface NotificationsRouterOptions { prisma: PrismaClient; accessSecret: string; }
@@ -59,7 +64,7 @@ export function createNotificationsRouter({ prisma, accessSecret }: Notification
     if (!parsed.success) { invalid(response, parsed.error.issues); return; }
     try {
       const userId = request.auth!.userId;
-      const { conversationId } = parsed.data;
+      const { conversationId, category } = parsed.data;
       if (conversationId) {
         const member = await prisma.conversationMember.findUnique({
           where: { conversationId_userId: { conversationId, userId } }, select: { conversationId: true },
@@ -68,9 +73,18 @@ export function createNotificationsRouter({ prisma, accessSecret }: Notification
       }
       const where: Prisma.NotificationWhereInput = {
           userId, readAt: null,
+          ...(category === 'CHATS' ? { type: 'CHAT' } : category === 'UPDATES' ? { type: { not: 'CHAT' } } : {}),
           ...(conversationId ? { payload: { path: ['conversationId'], equals: conversationId } } : {}),
       };
-      const result = await prisma.notification.updateMany({ where, data: { readAt: new Date() } });
+      const readAt = new Date();
+      if (conversationId) {
+        if (prisma.conversationMember.update) await prisma.conversationMember.update({
+          where: { conversationId_userId: { conversationId, userId } }, data: { lastReadAt: readAt },
+        });
+      } else if (category === 'CHATS') {
+        if (prisma.conversationMember.updateMany) await prisma.conversationMember.updateMany({ where: { userId }, data: { lastReadAt: readAt } });
+      }
+      const result = await prisma.notification.updateMany({ where, data: { readAt } });
       response.status(200).json(apiSuccess({ updated: result.count }));
     } catch (error) { next(error); }
   });

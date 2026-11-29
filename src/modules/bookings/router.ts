@@ -6,10 +6,12 @@ import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { bookingCancelSchema, bookingCreateSchema, bookingListQuerySchema, availabilityQuerySchema, walkInCreateSchema } from './schemas.js';
 import { bookingDetailsInclude, bookingDto, expirePendingHolds, paisaToPKR, type BookingDetails } from './service.js';
 import { buildSlots, localDateTimeToUtc, localDayBounds, timeToMinutes, utcInstantToLocal, weekdayForDate } from './schedule.js';
+import type { RealtimeHub } from '../../realtime/hub.js';
 
 export interface BookingRouterOptions {
   prisma: PrismaClient;
   accessSecret: string;
+  realtime?: RealtimeHub;
   onlineProvider: { provider: 'SAFEPAY' | 'DEVELOPMENT_MOCK'; environment: 'SANDBOX' | 'DEVELOPMENT' };
 }
 
@@ -148,7 +150,7 @@ async function reserveEquipment(tx: Prisma.TransactionClient, input: {
   });
 }
 
-export function createBookingRouter({ prisma, accessSecret, onlineProvider }: BookingRouterOptions): Router {
+export function createBookingRouter({ prisma, accessSecret, onlineProvider, realtime }: BookingRouterOptions): Router {
   const router = Router();
   const authenticate = requireAuth(prisma, accessSecret);
   const playerOnly = requireRole('PLAYER');
@@ -234,7 +236,7 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider }: Bo
           select: {
             id: true, venueId: true, name: true, sportId: true, openingTime: true, closingTime: true, availableDays: true,
             slotDurationMinutes: true, hourlyPricePaisa: true,
-            venue: { select: { timeZone: true } },
+            venue: { select: { timeZone: true, vendorProfile: { select: { ownerUserId: true } } } },
           },
         });
         if (!court) throw new HttpError(404, 'COURT_NOT_FOUND', 'The court was not found.');
@@ -343,7 +345,25 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider }: Bo
             }
           }
         }
-        return { booking: created, payment };
+        const vendorUserId = court.venue.vendorProfile.ownerUserId;
+        const notification = vendorUserId !== userId && tx.notification?.create
+          ? await tx.notification.create({ data: {
+            userId: vendorUserId,
+            type: 'BOOKING',
+            title: 'New court booking',
+            body: `${created.customer?.name || 'A player'} booked ${court.name} · ${input.date} at ${input.startTime}.`,
+            payload: { bookingId: created.id, venueId: court.venueId, courtId: court.id, playerUserId: userId },
+          } })
+          : null;
+        return { booking: created, payment, notification };
+      });
+      if (realtime && result.notification?.id && result.notification.createdAt) realtime.publishNotification({
+        userId: result.notification.userId,
+        notification: {
+          id: result.notification.id, userId: result.notification.userId, type: result.notification.type,
+          title: result.notification.title, body: result.notification.body, payload: result.notification.payload,
+          readAt: result.notification.readAt?.toISOString() ?? null, createdAt: result.notification.createdAt.toISOString(),
+        },
       });
       response.status(201).json(apiSuccess({
         booking: bookingDto(result.booking),

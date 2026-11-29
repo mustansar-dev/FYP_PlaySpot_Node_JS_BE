@@ -205,12 +205,12 @@ const conversationInclude = {
   tournament: { select: { id: true, status: true } },
 } satisfies Prisma.ConversationInclude;
 
-function conversationDto(row: Prisma.ConversationGetPayload<{ include: typeof conversationInclude }>) {
+function conversationDto(row: Prisma.ConversationGetPayload<{ include: typeof conversationInclude }>, unreadCount = 0) {
   const player = row.members.find(member => member.user.role === 'PLAYER');
   const vendor = row.members.find(member => member.user.role === 'VENDOR');
   const lastMessage = row.messages[0];
   return {
-    id: row.id, kind: row.kind, title: row.title, updatedAt: row.updatedAt.toISOString(),
+    id: row.id, kind: row.kind, title: row.title, updatedAt: row.updatedAt.toISOString(), unreadCount,
     ...(row.venue ? { venueId: row.venue.id, venueName: row.venue.name } : {}),
     vendorUserId: row.venue?.vendorProfile.ownerUserId ?? vendor?.user.id ?? null,
     playerUserId: player?.user.id ?? null, playerName: player?.user.name ?? null,
@@ -271,7 +271,7 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
       }
       const inviteCode = input.visibility === 'PRIVATE' ? randomBytes(32).toString('base64url') : undefined;
       const roomId = randomUUID();
-      const created = await prisma.$transaction(async tx => {
+      const result = await prisma.$transaction(async tx => {
         const sport = await tx.sport.findFirst({ where: { id: input.sportId, isActive: true }, select: { id: true } });
         if (!sport) throw new HttpError(400, 'INVALID_SPORT', 'The selected sport is unavailable.');
 
@@ -370,7 +370,7 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
         }
 
         const totalCostPaisaShares = sharesForRoom(totalCostPaisa, input.capacity, request.auth!.userId);
-        return tx.gameRoom.create({
+        const createdRoom = await tx.gameRoom.create({
           data: {
             id: roomId, organizerUserId: request.auth!.userId, sportId: input.sportId, venueId: input.venueId ?? null,
             courtId: input.courtId ?? null, bookingId, title: input.title, locationLabel: input.locationLabel,
@@ -386,8 +386,26 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
             } },
           }, include: roomInclude,
         });
+        const roomNotification = input.visibility === 'PUBLIC' && venue && tx.notification?.create
+          ? await tx.notification.create({ data: {
+            userId: venue.vendorProfile.ownerUserId,
+            type: 'SYSTEM',
+            title: 'New public game room at your venue',
+            body: `${createdRoom.title} was created at ${venue.name}.`,
+            payload: { kind: 'GAME_ROOM_CREATED', gameRoomId: createdRoom.id, venueId: venue.id },
+          } })
+          : null;
+        return { room: createdRoom, notification: roomNotification };
       });
-      response.status(201).json(apiSuccess({ room: roomDto(created), ...(inviteCode ? { inviteCode } : {}) }));
+      if (result.notification?.id && result.notification.createdAt) realtime.publishNotification({
+        userId: result.notification.userId,
+        notification: {
+          id: result.notification.id, userId: result.notification.userId, type: result.notification.type,
+          title: result.notification.title, body: result.notification.body, payload: result.notification.payload,
+          readAt: result.notification.readAt?.toISOString() ?? null, createdAt: result.notification.createdAt.toISOString(),
+        },
+      });
+      response.status(201).json(apiSuccess({ room: roomDto(result.room), ...(inviteCode ? { inviteCode } : {}) }));
     } catch (error) { next(error); }
   });
 
@@ -603,7 +621,17 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
         where: { members: { some: { userId: request.auth!.userId } } },
         include: conversationInclude, orderBy: { updatedAt: 'desc' },
       });
-      response.status(200).json(apiSuccess(rows.map(conversationDto)));
+      const unreadRows = rows.length ? await prisma.$queryRaw<Array<{ conversation_id: string; unread_count: number }>>`
+        SELECT cm.conversation_id::text AS conversation_id, COUNT(message.id)::int AS unread_count
+        FROM public.conversation_members cm
+        JOIN public.messages message ON message.conversation_id = cm.conversation_id
+        WHERE cm.user_id = ${request.auth!.userId}::uuid
+          AND message.sender_user_id <> cm.user_id
+          AND message.created_at > GREATEST(COALESCE(cm.last_read_at, cm.joined_at), cm.joined_at)
+        GROUP BY cm.conversation_id
+      ` : [];
+      const unreadByConversation = new Map(unreadRows.map(item => [item.conversation_id, Number(item.unread_count)]));
+      response.status(200).json(apiSuccess(rows.map(row => conversationDto(row, unreadByConversation.get(row.id) ?? 0))));
     } catch (error) { next(error); }
   });
 

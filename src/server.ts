@@ -44,6 +44,7 @@ async function main(): Promise<void> {
     bookings: {
       prisma,
       accessSecret: config.JWT_ACCESS_SECRET!,
+      realtime,
       onlineProvider: { provider: gateway.provider, environment: gateway.environment },
     },
     payments: {
