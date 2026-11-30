@@ -237,7 +237,7 @@ For the React Native app, open the sibling [FYP_PlaySpot_React_Native_FE](/home/
 | `NODE_ENV` | No | `development`, `test` or `production`; default `development`. |
 | `PORT` | No | HTTP port; default `4000`. |
 | `API_PREFIX` | No | Versioned route prefix; default `/api/v1`. |
-| `APP_ORIGINS` | No | Comma-separated browser origins; default local Metro web origin. Native requests without an Origin header are accepted. |
+| `APP_ORIGINS` | No | Comma-separated browser origins; defaults to the local web app and React Native development origins. Native requests without an Origin header are accepted. |
 | `PLAYSPOT_POSTGRES_ADMIN_URL` | Optional for new local DB provisioning | Local administrator connection used by `npm run setup` to create local roles/databases and enable extensions. Never commit or use for hosted/production setup. |
 | `PLAYSPOT_DB_NAME`, `PLAYSPOT_SHADOW_DB_NAME` | No | Local provisioner database names; defaults `playspot_db` and `playspot_shadow`. |
 | `PLAYSPOT_USER_PASSWORD`, `PLAYSPOT_MIGRATOR_PASSWORD` | No | Local provisioner role passwords. If blank, setup generates private values into ignored `.env`. |

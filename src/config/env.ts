@@ -17,7 +17,7 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   API_PREFIX: z.string().startsWith('/').default('/api/v1'),
-  APP_ORIGINS: z.string().default('http://localhost:8081'),
+  APP_ORIGINS: z.string().default('http://localhost:5173,http://127.0.0.1:5173,http://localhost:8081'),
   DATABASE_URL: z.string().url().refine(
     value => value.startsWith('postgresql://') || value.startsWith('postgres://'),
     'DATABASE_URL must be a PostgreSQL connection URL',
