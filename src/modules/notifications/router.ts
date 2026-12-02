@@ -17,7 +17,7 @@ const readAllSchema = z.object({
 });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-interface NotificationsRouterOptions { prisma: PrismaClient; accessSecret: string; }
+interface NotificationsRouterOptions { prisma: PrismaClient; accessSecret: string; realtime?: unknown; }
 
 function invalid(response: Response, issues: { path: PropertyKey[]; message: string }[]): void {
   response.status(400).json(apiError('VALIDATION_ERROR', 'The request is invalid.', issues.map(issue => ({ field: issue.path.join('.'), message: issue.message }))));
@@ -41,6 +41,28 @@ export function createNotificationsRouter({ prisma, accessSecret }: Notification
         id: item.id, userId: item.userId, type: item.type, title: item.title, body: item.body,
         payload: item.payload, readAt: item.readAt?.toISOString() ?? null, createdAt: item.createdAt.toISOString(),
       })), { page, limit, total }));
+    } catch (error) { next(error); }
+  });
+
+  /** Badge counts for the sidebar: unread updates, and unread chat messages across the user's conversations. */
+  router.get('/notifications/summary', authenticate, async (request, response, next) => {
+    try {
+      const userId = request.auth!.userId;
+      const [updates, chatRows] = await Promise.all([
+        prisma.notification.count({ where: { userId, readAt: null, type: { not: 'CHAT' } } }),
+        prisma.$queryRaw<Array<{ conversations: number; messages: number }>>`
+          SELECT COUNT(DISTINCT cm.conversation_id)::int AS conversations, COUNT(message.id)::int AS messages
+          FROM public.conversation_members cm
+          JOIN public.messages message ON message.conversation_id = cm.conversation_id
+          WHERE cm.user_id = ${userId}::uuid
+            AND message.sender_user_id <> cm.user_id
+            AND message.created_at > GREATEST(COALESCE(cm.last_read_at, cm.joined_at), cm.joined_at)
+        `,
+      ]);
+      const chats = chatRows[0] ?? { conversations: 0, messages: 0 };
+      response.status(200).json(apiSuccess({
+        updates, chatMessages: Number(chats.messages), chatConversations: Number(chats.conversations),
+      }));
     } catch (error) { next(error); }
   });
 

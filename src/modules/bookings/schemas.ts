@@ -31,6 +31,29 @@ export const bookingCreateSchema = bookingFields.extend({
 export const walkInCreateSchema = bookingFields.extend({
   customerName: z.string().trim().min(1).max(120),
   customerPhone: z.string().trim().max(32).optional(),
+  // True when the vendor took the full amount at the counter while creating the booking.
+  paymentCollected: z.boolean().default(false),
+  paymentNote: z.string().trim().max(300).optional(),
+});
+
+export const courtBlockCreateSchema = z.object({
+  date: dateKey,
+  startTime: time,
+  endTime: z.string().regex(/^(([01]\d|2[0-3]):[0-5]\d|24:00)$/),
+  reason: z.string().trim().max(255).optional(),
+}).superRefine((value, context) => {
+  const start = timeToMinutes(value.startTime);
+  const end = value.endTime === '24:00' ? 24 * 60 : timeToMinutes(value.endTime);
+  if (start === undefined || end === undefined || end <= start) {
+    context.addIssue({ code: 'custom', path: ['endTime'], message: 'End time must be later than start time.' });
+  }
+});
+
+export const courtBlockListQuerySchema = z.object({
+  from: dateKey.optional(),
+  to: dateKey.optional(),
+}).refine(value => value.from === undefined || value.to === undefined || value.from <= value.to, {
+  path: ['to'], message: 'End date must be on or after start date.',
 });
 
 export const bookingListQuerySchema = z.object({

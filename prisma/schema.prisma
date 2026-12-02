@@ -23,6 +23,28 @@ enum UserStatus {
   @@map("user_status")
 }
 
+enum AttachmentKind {
+  IMAGE
+  FILE
+
+  @@map("attachment_kind")
+}
+
+enum PrizeStatus {
+  NOT_APPLICABLE
+  PENDING
+  PAID
+
+  @@map("prize_status")
+}
+
+enum ThemePreference {
+  LIGHT
+  DARK
+
+  @@map("theme_preference")
+}
+
 enum VendorVerificationStatus {
   PENDING
   APPROVED
@@ -240,6 +262,8 @@ model User {
   email                String                  @unique @db.VarChar(320)
   phone                String?                 @unique @db.VarChar(32)
   passwordHash         String                  @map("password_hash") @db.VarChar(255)
+  themePreference      ThemePreference?        @map("theme_preference")
+  avatarUpdatedAt      DateTime?               @map("avatar_updated_at") @db.Timestamptz(3)
   createdAt            DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt            DateTime                @updatedAt @map("updated_at") @db.Timestamptz(3)
   preferredSports      UserSport[]
@@ -258,11 +282,38 @@ model User {
   organizedTournaments Tournament[]            @relation("TournamentOrganizer")
   tournamentEntries    TournamentParticipant[]
   payments             Payment[]
-  paymentAudits        PaymentStatusAudit[]       @relation("PaymentStatusAuditActor")
-  reviewedReceipts     PaymentReceipt[]           @relation("PaymentReceiptReviewer")
+  paymentAudits        PaymentStatusAudit[]    @relation("PaymentStatusAuditActor")
+  reviewedReceipts     PaymentReceipt[]        @relation("PaymentReceiptReviewer")
   notifications        Notification[]
+  avatar               UserAvatar?
+  passwordResetCodes   PasswordResetCode[]
+  prizesWon            Tournament[]            @relation("TournamentPrizeRecipient")
 
   @@map("users")
+}
+
+model PasswordResetCode {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  codeHash  String    @map("code_hash") @db.VarChar(128)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  attempts  Int       @default(0)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("password_reset_codes")
+}
+
+model UserAvatar {
+  userId    String   @id @map("user_id") @db.Uuid
+  mimeType  String   @map("mime_type") @db.VarChar(40)
+  data      Bytes
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_avatars")
 }
 
 model RefreshToken {
@@ -272,6 +323,7 @@ model RefreshToken {
   expiresAt    DateTime       @map("expires_at") @db.Timestamptz(3)
   revokedAt    DateTime?      @map("revoked_at") @db.Timestamptz(3)
   replacedById String?        @map("replaced_by_id") @db.Uuid
+  persistent   Boolean        @default(true)
   createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
   user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
   replacedBy   RefreshToken?  @relation("RefreshTokenRotation", fields: [replacedById], references: [id], onDelete: SetNull)
@@ -282,15 +334,15 @@ model RefreshToken {
 }
 
 model VendorProfile {
-  id                 String                   @id @default(uuid()) @db.Uuid
-  ownerUserId        String                   @unique @map("owner_user_id") @db.Uuid
-  businessName       String                   @map("business_name") @db.VarChar(160)
-  contactPhone       String                   @map("contact_phone") @db.VarChar(32)
-  verificationStatus VendorVerificationStatus @default(PENDING) @map("verification_status")
-  createdAt          DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt          DateTime                 @updatedAt @map("updated_at") @db.Timestamptz(3)
-  owner              User                     @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
-  venues             Venue[]
+  id                  String                     @id @default(uuid()) @db.Uuid
+  ownerUserId         String                     @unique @map("owner_user_id") @db.Uuid
+  businessName        String                     @map("business_name") @db.VarChar(160)
+  contactPhone        String                     @map("contact_phone") @db.VarChar(32)
+  verificationStatus  VendorVerificationStatus   @default(PENDING) @map("verification_status")
+  createdAt           DateTime                   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime                   @updatedAt @map("updated_at") @db.Timestamptz(3)
+  owner               User                       @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+  venues              Venue[]
   paymentInstructions VendorPaymentInstructions?
 
   @@map("vendor_profiles")
@@ -573,6 +625,9 @@ model Payment {
   idempotencyKey          String?                @map("idempotency_key") @db.VarChar(128)
   metadata                Json?
   settledAt               DateTime?              @map("settled_at") @db.Timestamptz(3)
+  refundedAt              DateTime?              @map("refunded_at") @db.Timestamptz(3)
+  refundMethod            String?                @map("refund_method") @db.VarChar(40)
+  refundReference         String?                @map("refund_reference") @db.VarChar(120)
   createdAt               DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt               DateTime               @updatedAt @map("updated_at") @db.Timestamptz(3)
   user                    User?                  @relation(fields: [userId], references: [id], onDelete: SetNull)
@@ -758,16 +813,32 @@ model ConversationMember {
 }
 
 model Message {
-  id             String       @id @default(uuid()) @db.Uuid
-  conversationId String       @map("conversation_id") @db.Uuid
-  senderUserId   String       @map("sender_user_id") @db.Uuid
-  body           String       @db.VarChar(4000)
-  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
-  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  sender         User         @relation(fields: [senderUserId], references: [id], onDelete: Restrict)
+  id             String              @id @default(uuid()) @db.Uuid
+  conversationId String              @map("conversation_id") @db.Uuid
+  senderUserId   String              @map("sender_user_id") @db.Uuid
+  body           String              @db.VarChar(4000)
+  createdAt      DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  conversation   Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender         User                @relation(fields: [senderUserId], references: [id], onDelete: Restrict)
+  attachments    MessageAttachment[]
 
   @@index([conversationId, createdAt])
   @@map("messages")
+}
+
+model MessageAttachment {
+  id        String         @id @default(uuid()) @db.Uuid
+  messageId String         @map("message_id") @db.Uuid
+  kind      AttachmentKind
+  mimeType  String         @map("mime_type") @db.VarChar(120)
+  fileName  String         @map("file_name") @db.VarChar(255)
+  sizeBytes Int            @map("size_bytes")
+  data      Bytes
+  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  message   Message        @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@map("message_attachments")
 }
 
 model Tournament {
@@ -786,9 +857,15 @@ model Tournament {
   status                 TournamentStatus        @default(UPCOMING)
   registrationOpen       Boolean                 @default(true) @map("registration_open")
   winnerTeamName         String?                 @map("winner_team_name") @db.VarChar(120)
+  prizeStatus            PrizeStatus             @default(NOT_APPLICABLE) @map("prize_status")
+  prizeRecipientUserId   String?                 @map("prize_recipient_user_id") @db.Uuid
+  prizePaidAt            DateTime?               @map("prize_paid_at") @db.Timestamptz(3)
+  prizePayoutMethod      String?                 @map("prize_payout_method") @db.VarChar(40)
+  prizePayoutReference   String?                 @map("prize_payout_reference") @db.VarChar(120)
   createdAt              DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt              DateTime                @updatedAt @map("updated_at") @db.Timestamptz(3)
   organizer              User                    @relation("TournamentOrganizer", fields: [organizerUserId], references: [id], onDelete: Restrict)
+  prizeRecipient         User?                   @relation("TournamentPrizeRecipient", fields: [prizeRecipientUserId], references: [id], onDelete: SetNull)
   venue                  Venue                   @relation(fields: [venueId], references: [id], onDelete: Restrict)
   sport                  Sport                   @relation(fields: [sportId], references: [id], onDelete: Restrict)
   reservations           Booking[]
@@ -823,17 +900,19 @@ model TournamentParticipant {
 }
 
 model Review {
-  id           String   @id @default(uuid()) @db.Uuid
-  venueId      String   @map("venue_id") @db.Uuid
-  bookingId    String   @map("booking_id") @db.Uuid
-  playerUserId String   @map("player_user_id") @db.Uuid
-  stars        Int
-  comment      String   @db.VarChar(2000)
-  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
-  venue        Venue    @relation(fields: [venueId], references: [id], onDelete: Cascade)
-  booking      Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  player       User     @relation(fields: [playerUserId], references: [id], onDelete: Restrict)
+  id              String    @id @default(uuid()) @db.Uuid
+  venueId         String    @map("venue_id") @db.Uuid
+  bookingId       String    @map("booking_id") @db.Uuid
+  playerUserId    String    @map("player_user_id") @db.Uuid
+  stars           Int
+  comment         String    @db.VarChar(2000)
+  vendorReply     String?   @map("vendor_reply") @db.VarChar(1000)
+  vendorRepliedAt DateTime? @map("vendor_replied_at") @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  venue           Venue     @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  booking         Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  player          User      @relation(fields: [playerUserId], references: [id], onDelete: Restrict)
 
   @@unique([bookingId, playerUserId])
   @@index([venueId, createdAt])

@@ -1,17 +1,23 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { Router, type Request, type Response } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
+import multer, { MulterError } from 'multer';
 import { Prisma, type PrismaClient } from '../../generated/prisma/client.js';
 import { apiError, apiSuccess } from '../../common/apiResponse.js';
 import { HttpError } from '../../common/httpError.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import type { RealtimeHub } from '../../realtime/hub.js';
-import { sendMessage } from './chatService.js';
+import {
+  MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, markConversationRead, messageAttachmentSelect, messageDto,
+  sendMessage, validateAttachment,
+} from './chatService.js';
+import { notificationEvent, settleSimulatedRefunds, type CreatedNotification } from '../payments/service.js';
 import { timeToMinutes, utcInstantToLocal, weekdayForDate } from '../bookings/schedule.js';
 import { paisaToPKR } from '../bookings/service.js';
 import {
-  leaderboardQuerySchema, messageCreateSchema, messageListQuerySchema, roomCreateSchema, roomJoinSchema,
-  roomListQuerySchema, standingsSchema, tournamentCreateSchema,
+  leaderboardQuerySchema, messageCreateSchema, messageListQuerySchema, prizePayoutSchema, roomCreateSchema, roomJoinSchema,
+  roomListQuerySchema, roomUpdateSchema, standingsSchema, tournamentCompleteSchema, tournamentCreateSchema,
   tournamentCancelSchema, tournamentJoinSchema, tournamentListQuerySchema, tournamentRegistrationSchema,
+  tournamentUpdateSchema,
 } from './schemas.js';
 
 interface CommunityRouterOptions { prisma: PrismaClient; accessSecret: string; realtime: RealtimeHub; }
@@ -27,6 +33,18 @@ function routeId(request: Request, name: string): string {
     throw new HttpError(400, 'INVALID_ID', `${name} must be a UUID.`);
   }
   return id;
+}
+
+/**
+ * An upcoming tournament becomes ACTIVE once its start time passes and stops taking registrations.
+ * Only the organizing vendor can move it to COMPLETED (or CANCELLED).
+ */
+export async function syncTournamentStatuses(prisma: Pick<PrismaClient, 'tournament'>, now = new Date()): Promise<number> {
+  const result = await prisma.tournament.updateMany({
+    where: { status: 'UPCOMING', startsAt: { lte: now } },
+    data: { status: 'ACTIVE', registrationOpen: false },
+  });
+  return result.count;
 }
 
 function hashInvite(code: string): Buffer { return createHash('sha256').update(code).digest(); }
@@ -74,6 +92,37 @@ function assertTournamentCourtSchedule(court: {
     throw new HttpError(409, 'TOURNAMENT_COURT_SLOT_CLOSED', 'The tournament time does not fit every selected court schedule.');
   }
   return Math.round(court.hourlyPricePaisa * duration / 60);
+}
+
+function assertRoomCourtSchedule(court: {
+  slotDurationMinutes: number; openingTime: string; closingTime: string; availableDays: string[]; venue: { timeZone: string };
+}, startsAt: Date, endsAt: Date): void {
+  try {
+    assertTournamentCourtSchedule({ ...court, hourlyPricePaisa: 0 }, startsAt, endsAt);
+  } catch {
+    throw new HttpError(409, 'ROOM_SLOT_CLOSED', 'The new room time does not fit the court operating schedule.');
+  }
+}
+
+/** Two writers racing for one court slot hit the bookings exclusion constraint; report it as a clash. */
+function mapScheduleConflict(error: unknown): unknown {
+  let candidate: unknown = error;
+  for (let depth = 0; depth < 4 && typeof candidate === 'object' && candidate !== null; depth += 1) {
+    const record = candidate as Record<string, unknown>;
+    if (record.code === '23P01' || (typeof record.message === 'string' && record.message.includes('bookings_no_active_court_overlap'))) {
+      return new HttpError(409, 'COURT_TIME_UNAVAILABLE', 'That court time was just taken. Choose another time.');
+    }
+    candidate = record.cause ?? record.meta;
+  }
+  return error;
+}
+
+/** Tournament court reservations finish with the tournament; they stay on the calendar as completed. */
+async function completeTournamentReservations(tx: Prisma.TransactionClient, tournamentId: string): Promise<void> {
+  await tx.booking.updateMany({
+    where: { tournamentId, source: 'TOURNAMENT', status: 'CONFIRMED' },
+    data: { status: 'COMPLETED' },
+  });
 }
 
 function roomDto(room: {
@@ -155,10 +204,10 @@ async function releaseRoomSeat(tx: Prisma.TransactionClient, input: {
   });
 }
 
-async function cancelRoomBooking(tx: Prisma.TransactionClient, input: { bookingId: string; actorUserId: string; now: Date }): Promise<void> {
+async function cancelRoomBooking(tx: Prisma.TransactionClient, input: { bookingId: string; actorUserId: string; now: Date }): Promise<CreatedNotification[]> {
   await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "bookings" WHERE "id" = ${input.bookingId}::uuid FOR UPDATE`);
   const booking = await tx.booking.findUnique({ where: { id: input.bookingId }, select: { id: true, status: true } });
-  if (!booking || ['CANCELLED', 'EXPIRED'].includes(booking.status)) return;
+  if (!booking || ['CANCELLED', 'EXPIRED'].includes(booking.status)) return [];
   const payments = await tx.payment.findMany({
     where: {
       OR: [
@@ -195,11 +244,35 @@ async function cancelRoomBooking(tx: Prisma.TransactionClient, input: { bookingI
     where: { id: input.bookingId },
     data: { status: 'CANCELLED', paymentStatus: refunded ? 'REFUND_PENDING' : 'FAILED', cancelledAt: input.now, holdExpiresAt: null },
   });
+  return settleSimulatedRefunds(tx, succeeded.map(payment => payment.id), input.actorUserId);
+}
+
+/**
+ * When a tournament with a prize is completed, the winning team's captain becomes the prize recipient
+ * and the payout waits in the organizer's queue until they record it.
+ */
+async function assignTournamentPrize(tx: Prisma.TransactionClient, tournament: {
+  id: string; title: string; prizePaisa: number; prizeStatus: string;
+}, winnerTeamName: string | null | undefined): Promise<CreatedNotification | null> {
+  if (!(tournament.prizePaisa > 0) || tournament.prizeStatus === 'PAID') return null;
+  const winner = winnerTeamName ? await tx.tournamentParticipant.findFirst({
+    where: { tournamentId: tournament.id, status: 'REGISTERED', teamName: winnerTeamName }, select: { userId: true },
+  }) : null;
+  await tx.tournament.update({ where: { id: tournament.id }, data: { prizeStatus: 'PENDING', prizeRecipientUserId: winner?.userId ?? null } });
+  if (!winner) return null;
+  return tx.notification.create({ data: {
+    userId: winner.userId, type: 'TOURNAMENT', title: `You won ${tournament.title}!`,
+    body: `Congratulations to ${winnerTeamName}. The PKR ${paisaToPKR(tournament.prizePaisa).toLocaleString('en-PK')} prize will be sent by the organizer, and you'll be notified when it is paid.`,
+    payload: { kind: 'TOURNAMENT_WON', tournamentId: tournament.id },
+  } });
 }
 
 const conversationInclude = {
-  members: { include: { user: { select: { id: true, name: true, role: true } } } },
-  messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1, include: { sender: { select: { id: true, name: true } } } },
+  members: { include: { user: { select: { id: true, name: true, role: true, avatarUpdatedAt: true } } } },
+  messages: {
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1,
+    include: { sender: { select: { id: true, name: true } }, attachments: { select: { kind: true }, take: 1 } },
+  },
   venue: { select: { id: true, name: true, vendorProfile: { select: { ownerUserId: true } } } },
   gameRoom: { select: { id: true, visibility: true, status: true } },
   tournament: { select: { id: true, status: true } },
@@ -214,10 +287,15 @@ function conversationDto(row: Prisma.ConversationGetPayload<{ include: typeof co
     ...(row.venue ? { venueId: row.venue.id, venueName: row.venue.name } : {}),
     vendorUserId: row.venue?.vendorProfile.ownerUserId ?? vendor?.user.id ?? null,
     playerUserId: player?.user.id ?? null, playerName: player?.user.name ?? null,
-    members: row.members.map(member => member.user),
+    members: row.members.map(({ user, lastReadAt }) => ({
+      id: user.id, name: user.name, role: user.role,
+      avatarPath: user.avatarUpdatedAt ? `/users/${user.id}/avatar?v=${user.avatarUpdatedAt.getTime()}` : null,
+      lastReadAt: lastReadAt?.toISOString() ?? null,
+    })),
     lastMessage: lastMessage ? {
       id: lastMessage.id, body: lastMessage.body, senderUserId: lastMessage.senderUserId,
       senderName: lastMessage.sender.name, createdAt: lastMessage.createdAt.toISOString(),
+      attachmentKind: lastMessage.attachments?.[0]?.kind ?? null,
     } : null,
     gameRoom: row.gameRoom, tournament: row.tournament,
   };
@@ -225,9 +303,77 @@ function conversationDto(row: Prisma.ConversationGetPayload<{ include: typeof co
 
 export function createCommunityRouter({ prisma, accessSecret, realtime }: CommunityRouterOptions): Router {
   const router = Router();
+  const publish = (notifications: Array<CreatedNotification | null | undefined>) => notifications.forEach(notification => {
+    if (notification?.id && notification.createdAt) realtime.publishNotification(notificationEvent(notification));
+  });
   const authenticate = requireAuth(prisma, accessSecret);
   const playerOnly = requireRole('PLAYER');
   const vendorOnly = requireRole('VENDOR');
+  const messageUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MAX_ATTACHMENT_BYTES, files: MAX_ATTACHMENTS_PER_MESSAGE, fields: 2, parts: MAX_ATTACHMENTS_PER_MESSAGE + 2 },
+  }).array('files', MAX_ATTACHMENTS_PER_MESSAGE);
+  /** Accepts JSON bodies as before, plus multipart bodies carrying up to four attachments. */
+  const parseMessageUpload = (request: Request, response: Response, next: NextFunction) => {
+    if (!request.is('multipart/form-data')) { next(); return; }
+    messageUpload(request, response, error => {
+      if (error instanceof MulterError) {
+        next(error.code === 'LIMIT_FILE_SIZE'
+          ? new HttpError(413, 'ATTACHMENT_TOO_LARGE', 'Each attachment may be up to 5 MB.')
+          : error.code === 'LIMIT_FILE_COUNT' || error.code === 'LIMIT_UNEXPECTED_FILE'
+            ? new HttpError(400, 'TOO_MANY_ATTACHMENTS', `Attach up to ${MAX_ATTACHMENTS_PER_MESSAGE} files per message.`)
+            : new HttpError(400, 'INVALID_ATTACHMENT_UPLOAD', 'The attachment upload is invalid.'));
+        return;
+      }
+      next(error);
+    });
+  };
+
+  /** Finds or opens the one-to-one venue chat between a player and the vendor that owns the venue. */
+  async function openVenueConversation(tx: Prisma.TransactionClient, venue: { id: string; name: string; vendorUserId: string }, playerUserId: string) {
+    const existing = await tx.conversation.findFirst({
+      where: {
+        kind: 'VENUE_VENDOR', venueId: venue.id,
+        AND: [
+          { members: { some: { userId: playerUserId } } },
+          { members: { some: { userId: venue.vendorUserId } } },
+        ],
+      }, include: conversationInclude,
+    });
+    if (existing) return existing;
+    return tx.conversation.create({
+      data: {
+        kind: 'VENUE_VENDOR', venueId: venue.id, title: `${venue.name} · venue chat`,
+        members: { create: [{ userId: playerUserId }, { userId: venue.vendorUserId }] },
+      }, include: conversationInclude,
+    });
+  }
+
+  router.post('/vendors/me/bookings/:bookingId/conversation', authenticate, vendorOnly, async (request, response, next) => {
+    try {
+      const bookingId = routeId(request, 'bookingId');
+      const conversation = await prisma.$transaction(async tx => {
+        const booking = await tx.booking.findFirst({
+          where: { id: bookingId, venue: { vendorProfile: { ownerUserId: request.auth!.userId } } },
+          select: {
+            id: true, source: true, customerUserId: true,
+            customer: { select: { id: true, role: true, status: true } },
+            venue: { select: { id: true, name: true } },
+          },
+        });
+        if (!booking) throw new HttpError(404, 'BOOKING_NOT_FOUND', 'The booking was not found.');
+        if (!booking.customer || booking.customer.role !== 'PLAYER') {
+          throw new HttpError(409, 'CUSTOMER_HAS_NO_ACCOUNT', booking.source === 'WALK_IN'
+            ? 'Walk-in customers do not have a PlaySpot account. Call them on the phone number saved with the booking.'
+            : 'This booking has no player account to chat with.');
+        }
+        if (booking.customer.status !== 'ACTIVE') throw new HttpError(409, 'CUSTOMER_UNAVAILABLE', 'This player account is not active.');
+        await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "venues" WHERE "id" = ${booking.venue.id}::uuid FOR UPDATE`);
+        return openVenueConversation(tx, { id: booking.venue.id, name: booking.venue.name, vendorUserId: request.auth!.userId }, booking.customer.id);
+      });
+      response.status(200).json(apiSuccess(conversationDto(conversation)));
+    } catch (error) { next(error); }
+  });
 
   router.post('/venues/:venueId/conversations', authenticate, playerOnly, async (request, response, next) => {
     try {
@@ -239,23 +385,7 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
           select: { id: true, name: true, vendorProfile: { select: { ownerUserId: true } } },
         });
         if (!venue) throw new HttpError(404, 'VENUE_NOT_FOUND', 'The venue was not found.');
-        const vendorUserId = venue.vendorProfile.ownerUserId;
-        const existing = await tx.conversation.findFirst({
-          where: {
-            kind: 'VENUE_VENDOR', venueId,
-            AND: [
-              { members: { some: { userId: request.auth!.userId } } },
-              { members: { some: { userId: vendorUserId } } },
-            ],
-          }, include: conversationInclude,
-        });
-        if (existing) return existing;
-        return tx.conversation.create({
-          data: {
-            kind: 'VENUE_VENDOR', venueId, title: `${venue.name} · venue chat`,
-            members: { create: [{ userId: request.auth!.userId }, { userId: vendorUserId }] },
-          }, include: conversationInclude,
-        });
+        return openVenueConversation(tx, { id: venue.id, name: venue.name, vendorUserId: venue.vendorProfile.ownerUserId }, request.auth!.userId);
       });
       response.status(200).json(apiSuccess(conversationDto(conversation)));
     } catch (error) { next(error); }
@@ -457,6 +587,131 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
     } catch (error) { next(error); }
   });
 
+  router.patch('/game-rooms/:roomId', authenticate, playerOnly, async (request, response, next) => {
+    const parsed = roomUpdateSchema.safeParse(request.body ?? {});
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const roomId = routeId(request, 'roomId');
+      const input = parsed.data;
+      const now = new Date();
+      const result = await prisma.$transaction(async tx => {
+        await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "game_rooms" WHERE "id" = ${roomId}::uuid FOR UPDATE`);
+        const room = await tx.gameRoom.findFirst({
+          where: { id: roomId, organizerUserId: request.auth!.userId },
+          include: { ...roomInclude, court: { select: {
+            id: true, name: true, hourlyPricePaisa: true, slotDurationMinutes: true, openingTime: true, closingTime: true,
+            availableDays: true, venue: { select: { timeZone: true } },
+          } } },
+        });
+        if (!room) throw new HttpError(404, 'ROOM_NOT_FOUND', 'The room was not found.');
+        if (!['OPEN', 'FULL'].includes(room.status)) throw new HttpError(409, 'ROOM_CLOSED', 'Closed or cancelled rooms cannot be edited.');
+        if (room.startsAt <= now) throw new HttpError(409, 'ROOM_ALREADY_STARTED', 'A room cannot be edited after its scheduled start.');
+
+        const data: Prisma.GameRoomUpdateInput = {};
+        if (input.title !== undefined) data.title = input.title;
+        if (input.locationLabel !== undefined) data.locationLabel = input.locationLabel;
+
+        // Schedule: free-form for rooms without a court; court rooms move their reservation to another
+        // slot of the same length, so the court price and every seat's share stay the same.
+        const scheduleChanged = input.startsAt && input.endsAt
+          && (input.startsAt.getTime() !== room.startsAt.getTime() || input.endsAt.getTime() !== room.endsAt.getTime());
+        if (scheduleChanged && input.startsAt && input.endsAt) {
+          if (room.court && room.bookingId) {
+            const oldDuration = room.endsAt.getTime() - room.startsAt.getTime();
+            if (input.endsAt.getTime() - input.startsAt.getTime() !== oldDuration) {
+              throw new HttpError(409, 'ROOM_DURATION_LOCKED', 'Court rooms keep the same length so every player’s share stays the same. Pick a new start time with the same duration.');
+            }
+            await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "courts" WHERE "id" = ${room.court.id}::uuid FOR UPDATE`);
+            assertRoomCourtSchedule(room.court, input.startsAt, input.endsAt);
+            const [block, overlap] = await Promise.all([
+              tx.courtBlock.findFirst({ where: { courtId: room.court.id, startsAt: { lt: input.endsAt }, endsAt: { gt: input.startsAt } }, select: { id: true } }),
+              tx.booking.findFirst({
+                where: {
+                  id: { not: room.bookingId }, courtId: room.court.id, startsAt: { lt: input.endsAt }, endsAt: { gt: input.startsAt },
+                  OR: [{ status: { in: ['CONFIRMED', 'COMPLETED'] } }, { status: 'PENDING_PAYMENT', holdExpiresAt: { gt: now } }],
+                }, select: { id: true },
+              }),
+            ]);
+            if (block) throw new HttpError(409, 'ROOM_SLOT_BLOCKED', 'The new room time is blocked by the venue.');
+            if (overlap) throw new HttpError(409, 'ROOM_SLOT_UNAVAILABLE', 'The new court time is already reserved.');
+            await tx.booking.update({ where: { id: room.bookingId }, data: { startsAt: input.startsAt, endsAt: input.endsAt } });
+          }
+          data.startsAt = input.startsAt;
+          data.endsAt = input.endsAt;
+        }
+
+        // Capacity: shares are recalculated, so it can only change while nobody else is paying for a seat.
+        let shares: ReturnType<typeof sharesForRoom> | null = null;
+        if (input.capacity !== undefined && input.capacity !== room.capacity) {
+          if (input.capacity < room.members.length) {
+            throw new HttpError(409, 'ROOM_CAPACITY_TOO_SMALL', `This room already has ${room.members.length} players.`);
+          }
+          if (room.members.some(member => member.seatIndex >= input.capacity!)) {
+            throw new HttpError(409, 'ROOM_SEATS_IN_USE', 'Players are sitting in seats above the new capacity. Remove them first or choose a larger size.');
+          }
+          if (room.totalCostPaisa > 0 && room.members.some(member => member.userId !== room.organizerUserId)) {
+            throw new HttpError(409, 'ROOM_CAPACITY_LOCKED', 'Paid court rooms can change size only before other players join, because their shares are already set.');
+          }
+          shares = sharesForRoom(room.totalCostPaisa, input.capacity, room.organizerUserId);
+          data.capacity = input.capacity;
+          data.perPlayerSharePaisa = Math.floor(room.totalCostPaisa / input.capacity);
+          data.status = room.members.length >= input.capacity ? 'FULL' : 'OPEN';
+        }
+
+        let inviteCode: string | undefined;
+        if (input.visibility && input.visibility !== room.visibility) {
+          data.visibility = input.visibility;
+          if (input.visibility === 'PRIVATE') {
+            inviteCode = randomBytes(32).toString('base64url');
+            data.inviteCodeHash = hashInvite(inviteCode).toString('hex');
+          } else {
+            data.inviteCodeHash = null;
+          }
+        }
+
+        await tx.gameRoom.update({ where: { id: roomId }, data });
+        if (shares) {
+          const organizerShare = shares[0]!;
+          await tx.gameRoomShare.deleteMany({ where: { gameRoomId: roomId, userId: null } });
+          await tx.gameRoomShare.updateMany({ where: { gameRoomId: roomId, seatIndex: 0 }, data: { amountPaisa: organizerShare.amountPaisa } });
+          await tx.gameRoomShare.createMany({ data: shares.filter(share => share.seatIndex > 0 && !room.members.some(member => member.seatIndex === share.seatIndex))
+            .map(share => ({ ...share, gameRoomId: roomId })) });
+          if (room.bookingId && room.totalCostPaisa > 0) {
+            const participant = await tx.bookingParticipant.findUnique({
+              where: { bookingId_userId: { bookingId: room.bookingId, userId: room.organizerUserId } }, include: { contribution: true },
+            });
+            if (participant?.contribution && participant.contribution.amountPaidPaisa === 0) {
+              await tx.bookingParticipant.update({ where: { id: participant.id }, data: { sharePaisa: organizerShare.amountPaisa } });
+              await tx.paymentContribution.update({ where: { id: participant.contribution.id }, data: { amountDuePaisa: organizerShare.amountPaisa } });
+              await tx.payment.updateMany({
+                where: { contributionId: participant.contribution.id, status: 'DUE_AT_VENUE' },
+                data: { amountPaisa: organizerShare.amountPaisa },
+              });
+            }
+          }
+        }
+        if (input.title !== undefined) await tx.conversation.updateMany({ where: { gameRoomId: roomId }, data: { title: input.title } });
+
+        const changes = [
+          input.title !== undefined && input.title !== room.title ? 'name' : null,
+          scheduleChanged ? 'time' : null,
+          input.locationLabel !== undefined && input.locationLabel !== room.locationLabel ? 'location' : null,
+          shares ? 'size' : null,
+        ].filter((item): item is string => Boolean(item));
+        const notifications = changes.length ? await Promise.all(room.members.filter(member => member.userId !== request.auth!.userId)
+          .map(member => tx.notification.create({ data: {
+            userId: member.userId, type: 'SYSTEM', title: `${input.title ?? room.title} was updated`,
+            body: `The host changed the room ${changes.join(', ')}.`,
+            payload: { kind: 'GAME_ROOM_UPDATED', gameRoomId: roomId },
+          } }))) : [];
+        const fresh = await tx.gameRoom.findUniqueOrThrow({ where: { id: roomId }, include: roomInclude });
+        return { room: fresh, inviteCode, notifications };
+      });
+      publish(result.notifications);
+      response.status(200).json(apiSuccess({ room: roomDto(result.room), ...(result.inviteCode ? { inviteCode: result.inviteCode } : {}) }));
+    } catch (error) { next(mapScheduleConflict(error)); }
+  });
+
   router.get('/game-rooms/:roomId', authenticate, async (request, response, next) => {
     try {
       const roomId = routeId(request, 'roomId');
@@ -608,10 +863,12 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
         const now = new Date();
         if (room.startsAt <= now) throw new HttpError(409, 'ROOM_ALREADY_STARTED', 'A room cannot be closed after its scheduled start.');
         await tx.gameRoom.update({ where: { id: roomId }, data: { status: 'CLOSED' } });
-        if (room.bookingId) await cancelRoomBooking(tx, { bookingId: room.bookingId, actorUserId: request.auth!.userId, now });
-        return { closed: true, bookingReleased: Boolean(room.bookingId) };
+        const refundNotifications = room.bookingId ? await cancelRoomBooking(tx, { bookingId: room.bookingId, actorUserId: request.auth!.userId, now }) : [];
+        return { closed: true, bookingReleased: Boolean(room.bookingId), refundNotifications };
       });
-      response.status(200).json(apiSuccess(result));
+      const { refundNotifications, ...body } = result;
+      publish(refundNotifications);
+      response.status(200).json(apiSuccess(body));
     } catch (error) { next(error); }
   });
 
@@ -642,27 +899,68 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
       const conversationId = routeId(request, 'conversationId');
       const member = await prisma.conversationMember.findUnique({ where: { conversationId_userId: { conversationId, userId: request.auth!.userId } } });
       if (!member) throw new HttpError(404, 'CONVERSATION_NOT_FOUND', 'The conversation was not found.');
-      const messages = await prisma.message.findMany({
+      // `before` pages backwards through history; one extra row tells the client whether older messages exist.
+      const rows = await prisma.message.findMany({
         where: { conversationId, ...(parsed.data.before ? { createdAt: { lt: parsed.data.before } } : {}) },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: parsed.data.limit,
-        include: { sender: { select: { id: true, name: true } } },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: parsed.data.limit + 1,
+        include: { sender: { select: { id: true, name: true } }, attachments: { select: messageAttachmentSelect, orderBy: { createdAt: 'asc' } } },
       });
-      await prisma.conversationMember.update({ where: { conversationId_userId: { conversationId, userId: request.auth!.userId } }, data: { lastReadAt: new Date() } });
-      const data = messages.reverse().map(message => ({
-        id: message.id, conversationId, senderUserId: message.senderUserId, senderName: message.sender.name,
-        body: message.body, createdAt: message.createdAt.toISOString(),
+      const hasMore = rows.length > parsed.data.limit;
+      const messages = rows.slice(0, parsed.data.limit);
+      // Opening the latest page marks the chat read; paging back through history does not change read state.
+      const readState = parsed.data.before ? null : await markConversationRead(prisma, realtime, conversationId, request.auth!.userId);
+      const members = await prisma.conversationMember.findMany({ where: { conversationId }, select: { userId: true, lastReadAt: true } });
+      const data = messages.reverse().map(messageDto);
+      response.status(200).json(apiSuccess(data, {
+        page: 1, limit: parsed.data.limit, total: data.length, hasMore,
+        readers: members.map(item => ({
+          userId: item.userId,
+          lastReadAt: item.userId === request.auth!.userId && readState ? readState.lastReadAt : item.lastReadAt?.toISOString() ?? null,
+        })),
       }));
-      response.status(200).json(apiSuccess(data, { page: 1, limit: parsed.data.limit, total: data.length }));
     } catch (error) { next(error); }
   });
 
-  router.post('/conversations/:conversationId/messages', authenticate, async (request, response, next) => {
-    const parsed = messageCreateSchema.safeParse(request.body);
+  router.post('/conversations/:conversationId/read', authenticate, async (request, response, next) => {
+    try {
+      const conversationId = routeId(request, 'conversationId');
+      response.status(200).json(apiSuccess(await markConversationRead(prisma, realtime, conversationId, request.auth!.userId)));
+    } catch (error) { next(error); }
+  });
+
+  router.post('/conversations/:conversationId/messages', authenticate, parseMessageUpload, async (request, response, next) => {
+    const parsed = messageCreateSchema.safeParse(request.body ?? {});
     if (!parsed.success) { invalid(response, parsed.error.issues); return; }
     try {
       const conversationId = routeId(request, 'conversationId');
-      const message = await sendMessage(prisma, realtime, conversationId, request.auth!.userId, parsed.data.body);
+      const files = Array.isArray(request.files) ? request.files : [];
+      const attachments = files.map(validateAttachment);
+      const message = await sendMessage(prisma, realtime, conversationId, request.auth!.userId, parsed.data.body, attachments);
       response.status(201).json(apiSuccess(message));
+    } catch (error) { next(error); }
+  });
+
+  router.get('/conversations/:conversationId/attachments/:attachmentId', authenticate, async (request, response, next) => {
+    try {
+      const conversationId = routeId(request, 'conversationId');
+      const attachmentId = routeId(request, 'attachmentId');
+      const attachment = await prisma.messageAttachment.findFirst({
+        where: { id: attachmentId, message: { conversationId, conversation: { members: { some: { userId: request.auth!.userId } } } } },
+        select: { kind: true, mimeType: true, fileName: true, sizeBytes: true, data: true },
+      });
+      if (!attachment) throw new HttpError(404, 'ATTACHMENT_NOT_FOUND', 'The attachment was not found.');
+      const inline = attachment.kind === 'IMAGE' || attachment.mimeType === 'application/pdf';
+      const asciiName = attachment.fileName.replace(/[^\x20-\x7e]/g, '_').replace(/[\\"]/g, '_');
+      response.set({
+        'Content-Type': attachment.mimeType,
+        'Content-Length': String(attachment.sizeBytes),
+        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(attachment.fileName)}`,
+        'Cache-Control': 'private, max-age=86400, immutable',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
+        'Cross-Origin-Resource-Policy': 'same-site',
+      });
+      response.status(200).end(Buffer.from(attachment.data));
     } catch (error) { next(error); }
   });
 
@@ -671,6 +969,7 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
     if (!parsed.success) { invalid(response, parsed.error.issues); return; }
     try {
       const { page, limit, sportId, status } = parsed.data;
+      await syncTournamentStatuses(prisma);
       const where: Prisma.TournamentWhereInput = { ...(sportId ? { sportId } : {}), ...(status ? { status } : {}) };
       const [items, total] = await Promise.all([
         prisma.tournament.findMany({ where, include: { venue: { select: { id: true, name: true, city: true } }, sport: { select: { id: true, name: true, code: true } }, organizer: { select: { id: true, name: true } }, _count: { select: { participants: { where: { status: 'REGISTERED' } } } } }, orderBy: [{ startsAt: 'asc' }, { id: 'asc' }], skip: (page - 1) * limit, take: limit }),
@@ -685,6 +984,7 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
 
   router.get('/tournaments/me', authenticate, playerOnly, async (request, response, next) => {
     try {
+      await syncTournamentStatuses(prisma);
       const rows = await prisma.tournament.findMany({
         where: { participants: { some: { userId: request.auth!.userId, status: 'REGISTERED' } } },
         include: {
@@ -788,6 +1088,7 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
   router.get('/tournaments/:tournamentId', async (request, response, next) => {
     try {
       const tournamentId = routeId(request, 'tournamentId');
+      await syncTournamentStatuses(prisma);
       const tournament = await prisma.tournament.findUnique({ where: { id: tournamentId }, include: {
         venue: { select: { id: true, name: true, city: true } }, sport: { select: { id: true, name: true, code: true } }, organizer: { select: { id: true, name: true } },
         reservations: { where: { status: { not: 'CANCELLED' } }, include: { court: { select: { id: true, name: true } } }, orderBy: { startsAt: 'asc' } },
@@ -906,8 +1207,10 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
         await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "tournaments" WHERE "id" = ${tournamentId}::uuid FOR UPDATE`);
         const participant = await tx.tournamentParticipant.findUnique({ where: { tournamentId_userId: { tournamentId, userId: request.auth!.userId } } });
         if (!participant || participant.status !== 'REGISTERED') throw new HttpError(404, 'TEAM_NOT_FOUND', 'Your registered team was not found.');
+        const refundIds: string[] = [];
         if (participant.paymentStatus === 'PAID') {
           const payments = await tx.payment.findMany({ where: { tournamentParticipantId: participant.id, status: 'SUCCEEDED' }, select: { id: true, amountPaisa: true } });
+          refundIds.push(...payments.map(payment => payment.id));
           if (payments.length) {
             await tx.payment.updateMany({ where: { id: { in: payments.map(payment => payment.id) } }, data: { status: 'REFUND_PENDING' } });
             await tx.paymentStatusAudit.createMany({ data: payments.map(payment => ({
@@ -933,9 +1236,16 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
         } });
         const conversation = await tx.conversation.findUnique({ where: { tournamentId }, select: { id: true } });
         if (conversation) await tx.conversationMember.deleteMany({ where: { conversationId: conversation.id, userId: request.auth!.userId } });
-        return { withdrawn: true, refundStatus: paid ? 'REFUND_PENDING' : 'NOT_APPLICABLE' };
+        const refundNotifications = paid ? await settleSimulatedRefunds(tx, refundIds, request.auth!.userId) : [];
+        return {
+          withdrawn: true,
+          refundStatus: !paid ? 'NOT_APPLICABLE' : refundNotifications.length === refundIds.length && refundIds.length ? 'REFUNDED' : 'REFUND_PENDING',
+          refundNotifications,
+        };
       });
-      response.status(200).json(apiSuccess(result));
+      const { refundNotifications, ...body } = result;
+      publish(refundNotifications);
+      response.status(200).json(apiSuccess(body));
     } catch (error) { next(error); }
   });
 
@@ -944,20 +1254,253 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
     if (!parsed.success) { invalid(response, parsed.error.issues); return; }
     try {
       const tournamentId = routeId(request, 'tournamentId');
+      await syncTournamentStatuses(prisma);
       const tournament = await prisma.tournament.findFirst({ where: { id: tournamentId, organizerUserId: request.auth!.userId } });
       if (!tournament) throw new HttpError(404, 'TOURNAMENT_NOT_FOUND', 'The tournament was not found.');
+      if (tournament.status === 'CANCELLED') throw new HttpError(409, 'TOURNAMENT_CANCELLED', 'Results cannot be saved for a cancelled tournament.');
+      const requestedStatus = parsed.data.status;
+      if (requestedStatus && tournament.startsAt > new Date()) {
+        throw new HttpError(409, 'TOURNAMENT_NOT_STARTED', 'A tournament becomes active at its start time and can only be completed after it starts.');
+      }
+      if (requestedStatus === 'ACTIVE' && tournament.status === 'COMPLETED') {
+        throw new HttpError(409, 'TOURNAMENT_ALREADY_COMPLETED', 'This tournament is already completed.');
+      }
       const participants = await prisma.tournamentParticipant.findMany({ where: { tournamentId, status: 'REGISTERED' }, select: { id: true } });
       const participantIds = new Set(participants.map(item => item.id));
       if (parsed.data.results.some(result => !participantIds.has(result.participantId))) throw new HttpError(400, 'INVALID_STANDING_PARTICIPANT', 'Every result must refer to a registered participant in this tournament.');
       const updated = await prisma.$transaction(async tx => {
         for (const result of parsed.data.results) await tx.tournamentParticipant.update({ where: { id: result.participantId }, data: { wins: result.wins, points: result.points } });
-        return tx.tournament.update({ where: { id: tournamentId }, data: {
-          status: parsed.data.status,
-          registrationOpen: parsed.data.status === 'ACTIVE' ? false : tournament.registrationOpen,
+        if (requestedStatus === 'COMPLETED') await completeTournamentReservations(tx, tournamentId);
+        const saved = await tx.tournament.update({ where: { id: tournamentId }, data: {
+          ...(requestedStatus ? { status: requestedStatus, registrationOpen: false } : {}),
           ...(parsed.data.winnerTeamName ? { winnerTeamName: parsed.data.winnerTeamName } : {}),
         } });
+        const completedNow = saved.status === 'COMPLETED' && (requestedStatus === 'COMPLETED' || parsed.data.winnerTeamName);
+        const notification = completedNow && saved.prizeStatus !== 'PAID'
+          && (tournament.status !== 'COMPLETED' || saved.winnerTeamName !== tournament.winnerTeamName)
+          ? await assignTournamentPrize(tx, saved, saved.winnerTeamName) : null;
+        return { saved, notification };
       });
-      response.status(200).json(apiSuccess({ id: updated.id, status: updated.status, winnerTeamName: updated.winnerTeamName }));
+      publish([updated.notification]);
+      response.status(200).json(apiSuccess({ id: updated.saved.id, status: updated.saved.status, winnerTeamName: updated.saved.winnerTeamName }));
+    } catch (error) { next(error); }
+  });
+
+  router.post('/tournaments/:tournamentId/complete', authenticate, vendorOnly, async (request, response, next) => {
+    const parsed = tournamentCompleteSchema.safeParse(request.body ?? {});
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const tournamentId = routeId(request, 'tournamentId');
+      await syncTournamentStatuses(prisma);
+      const updated = await prisma.$transaction(async tx => {
+        await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "tournaments" WHERE "id" = ${tournamentId}::uuid FOR UPDATE`);
+        const tournament = await tx.tournament.findFirst({
+          where: { id: tournamentId, organizerUserId: request.auth!.userId },
+          select: {
+            id: true, title: true, status: true, startsAt: true, prizePaisa: true, prizeStatus: true, winnerTeamName: true,
+            participants: { where: { status: 'REGISTERED' }, select: { teamName: true } },
+          },
+        });
+        if (!tournament) throw new HttpError(404, 'TOURNAMENT_NOT_FOUND', 'The tournament was not found.');
+        if (tournament.status === 'COMPLETED') throw new HttpError(409, 'TOURNAMENT_ALREADY_COMPLETED', 'This tournament is already completed.');
+        if (tournament.status === 'CANCELLED') throw new HttpError(409, 'TOURNAMENT_CANCELLED', 'A cancelled tournament cannot be completed.');
+        if (tournament.status !== 'ACTIVE' || tournament.startsAt > new Date()) {
+          throw new HttpError(409, 'TOURNAMENT_NOT_STARTED', 'A tournament can be marked completed after its start time.');
+        }
+        const winner = parsed.data.winnerTeamName;
+        if (winner && !tournament.participants.some(item => item.teamName === winner)) {
+          throw new HttpError(400, 'INVALID_WINNER_TEAM', 'The winner must be one of the registered teams.');
+        }
+        await completeTournamentReservations(tx, tournamentId);
+        const completed = await tx.tournament.update({ where: { id: tournamentId }, data: {
+          status: 'COMPLETED', registrationOpen: false, ...(winner ? { winnerTeamName: winner } : {}),
+        } });
+        const notification = await assignTournamentPrize(tx, tournament, winner ?? tournament.winnerTeamName);
+        const fresh = await tx.tournament.findUnique({ where: { id: tournamentId }, select: { prizeStatus: true, prizeRecipientUserId: true } });
+        return { tournament: completed, prize: fresh, notification };
+      });
+      publish([updated.notification]);
+      response.status(200).json(apiSuccess({
+        id: updated.tournament.id, status: updated.tournament.status, registrationOpen: updated.tournament.registrationOpen,
+        winnerTeamName: updated.tournament.winnerTeamName,
+        prizeStatus: updated.prize?.prizeStatus ?? updated.tournament.prizeStatus,
+        prizeRecipientUserId: updated.prize?.prizeRecipientUserId ?? null,
+      }));
+    } catch (error) { next(error); }
+  });
+
+  router.patch('/tournaments/:tournamentId', authenticate, vendorOnly, async (request, response, next) => {
+    const parsed = tournamentUpdateSchema.safeParse(request.body ?? {});
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const tournamentId = routeId(request, 'tournamentId');
+      const input = parsed.data;
+      await syncTournamentStatuses(prisma);
+      const now = new Date();
+      const result = await prisma.$transaction(async tx => {
+        await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "tournaments" WHERE "id" = ${tournamentId}::uuid FOR UPDATE`);
+        const tournament = await tx.tournament.findFirst({
+          where: { id: tournamentId, organizerUserId: request.auth!.userId },
+          include: {
+            reservations: { where: { source: 'TOURNAMENT', status: { in: ['CONFIRMED', 'COMPLETED'] } }, select: { id: true, courtId: true } },
+            participants: { where: { status: 'REGISTERED' }, select: { id: true, userId: true } },
+          },
+        });
+        if (!tournament) throw new HttpError(404, 'TOURNAMENT_NOT_FOUND', 'The tournament was not found.');
+        if (tournament.status !== 'UPCOMING' || tournament.startsAt <= now) {
+          throw new HttpError(409, 'TOURNAMENT_LOCKED', 'Only upcoming tournaments can be edited. Once it starts, record results instead.');
+        }
+        const teams = tournament.participants.length;
+        if (input.maxTeams !== undefined && input.maxTeams < teams) {
+          throw new HttpError(409, 'TOURNAMENT_MAX_TEAMS_TOO_SMALL', `${teams} teams have already registered.`);
+        }
+        if (teams && input.teamSize !== undefined && input.teamSize !== tournament.teamSize) {
+          throw new HttpError(409, 'TOURNAMENT_TEAM_SIZE_LOCKED', 'Team size cannot change after teams have registered.');
+        }
+        if (teams && input.entryFeePerPlayerPaisa !== undefined && input.entryFeePerPlayerPaisa !== tournament.entryFeePerPlayerPaisa) {
+          throw new HttpError(409, 'TOURNAMENT_ENTRY_FEE_LOCKED', 'The entry fee cannot change after teams have registered and been charged.');
+        }
+
+        const startsAt = input.startsAt ?? tournament.startsAt;
+        const endsAt = input.endsAt ?? tournament.endsAt;
+        const currentCourtIds = [...new Set(tournament.reservations.map(item => item.courtId))];
+        const courtIds = input.courtIds ?? currentCourtIds;
+        const scheduleChanged = startsAt.getTime() !== tournament.startsAt.getTime() || endsAt.getTime() !== tournament.endsAt.getTime();
+        const courtsChanged = input.courtIds !== undefined
+          && (input.courtIds.length !== currentCourtIds.length || input.courtIds.some(id => !currentCourtIds.includes(id)));
+        if (scheduleChanged || courtsChanged) {
+          const orderedCourtIds = [...courtIds].sort();
+          for (const courtId of orderedCourtIds) {
+            await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "courts" WHERE "id" = ${courtId}::uuid FOR UPDATE`);
+          }
+          const courts = await tx.court.findMany({
+            where: { id: { in: orderedCourtIds }, venueId: tournament.venueId, sportId: tournament.sportId, isActive: true },
+            select: {
+              id: true, venueId: true, hourlyPricePaisa: true, slotDurationMinutes: true, openingTime: true, closingTime: true,
+              availableDays: true, venue: { select: { id: true, timeZone: true } },
+            },
+          });
+          if (courts.length !== orderedCourtIds.length) throw new HttpError(400, 'INVALID_TOURNAMENT_COURT', 'Choose active courts for this sport at the tournament venue.');
+          for (const court of courts) {
+            assertTournamentCourtSchedule(court, startsAt, endsAt);
+            const [block, overlap] = await Promise.all([
+              tx.courtBlock.findFirst({ where: { courtId: court.id, startsAt: { lt: endsAt }, endsAt: { gt: startsAt } }, select: { id: true } }),
+              tx.booking.findFirst({
+                where: {
+                  courtId: court.id, startsAt: { lt: endsAt }, endsAt: { gt: startsAt },
+                  NOT: { tournamentId },
+                  OR: [{ status: { in: ['CONFIRMED', 'COMPLETED'] } }, { status: 'PENDING_PAYMENT', holdExpiresAt: { gt: now } }],
+                }, select: { id: true },
+              }),
+            ]);
+            if (block) throw new HttpError(409, 'TOURNAMENT_COURT_BLOCKED', 'A selected court is blocked during the new tournament time.');
+            if (overlap) throw new HttpError(409, 'TOURNAMENT_COURT_UNAVAILABLE', 'A selected court already has a booking during the new tournament time.');
+          }
+          const removed = tournament.reservations.filter(item => !courtIds.includes(item.courtId));
+          if (removed.length) await tx.booking.updateMany({
+            where: { id: { in: removed.map(item => item.id) } },
+            data: { status: 'CANCELLED', paymentStatus: 'FAILED', cancelledAt: now },
+          });
+          const kept = tournament.reservations.filter(item => courtIds.includes(item.courtId));
+          for (const reservation of kept) await tx.booking.update({ where: { id: reservation.id }, data: { startsAt, endsAt } });
+          for (const court of courts.filter(item => !kept.some(reservation => reservation.courtId === item.id))) {
+            await tx.booking.create({ data: {
+              venueId: court.venueId, courtId: court.id, customerUserId: request.auth!.userId,
+              createdByUserId: request.auth!.userId, tournamentId, source: 'TOURNAMENT', status: 'CONFIRMED',
+              paymentMode: 'PAY_AT_VENUE', paymentStatus: 'PAID', startsAt, endsAt, timeZone: court.venue.timeZone,
+              groundFeePaisa: 0, addOnsTotalPaisa: 0, totalPaisa: 0, currency: 'PKR', holdExpiresAt: null,
+            } });
+          }
+        }
+
+        const updated = await tx.tournament.update({ where: { id: tournamentId }, data: {
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(scheduleChanged ? { startsAt, endsAt } : {}),
+          ...(input.maxTeams !== undefined ? { maxTeams: input.maxTeams } : {}),
+          ...(input.teamSize !== undefined ? { teamSize: input.teamSize } : {}),
+          ...(input.entryFeePerPlayerPaisa !== undefined ? { entryFeePerPlayerPaisa: input.entryFeePerPlayerPaisa } : {}),
+          ...(input.prizePaisa !== undefined ? { prizePaisa: input.prizePaisa } : {}),
+        } });
+        if (input.title !== undefined) await tx.conversation.updateMany({ where: { tournamentId }, data: { title: input.title } });
+        const changes = [
+          input.title !== undefined && input.title !== tournament.title ? 'name' : null,
+          scheduleChanged ? 'schedule' : null,
+          courtsChanged ? 'courts' : null,
+          input.prizePaisa !== undefined && input.prizePaisa !== tournament.prizePaisa ? 'prize' : null,
+          input.maxTeams !== undefined && input.maxTeams !== tournament.maxTeams ? 'team limit' : null,
+        ].filter((item): item is string => Boolean(item));
+        const notifications = changes.length ? await Promise.all(tournament.participants.map(participant => tx.notification.create({ data: {
+          userId: participant.userId, type: 'TOURNAMENT', title: `${updated.title} was updated`,
+          body: `The organizer changed the ${changes.join(', ')}.`,
+          payload: { kind: 'TOURNAMENT_UPDATED', tournamentId },
+        } }))) : [];
+        const fresh = await tx.tournament.findUniqueOrThrow({ where: { id: tournamentId }, include: {
+          venue: { select: { id: true, name: true, city: true } }, sport: { select: { id: true, name: true, code: true } },
+          organizer: { select: { id: true, name: true } },
+          reservations: { where: { status: { not: 'CANCELLED' } }, include: { court: { select: { id: true, name: true } } }, orderBy: { startsAt: 'asc' } },
+        } });
+        return { tournament: fresh, notifications };
+      });
+      publish(result.notifications);
+      const tournament = result.tournament;
+      response.status(200).json(apiSuccess({
+        ...tournament, startsAt: tournament.startsAt.toISOString(), endsAt: tournament.endsAt.toISOString(),
+        createdAt: tournament.createdAt.toISOString(), updatedAt: tournament.updatedAt.toISOString(),
+      }));
+    } catch (error) { next(mapScheduleConflict(error)); }
+  });
+
+  router.post('/tournaments/:tournamentId/prize-payout', authenticate, vendorOnly, async (request, response, next) => {
+    const parsed = prizePayoutSchema.safeParse(request.body ?? {});
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const tournamentId = routeId(request, 'tournamentId');
+      const result = await prisma.$transaction(async tx => {
+        await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "tournaments" WHERE "id" = ${tournamentId}::uuid FOR UPDATE`);
+        const tournament = await tx.tournament.findFirst({
+          where: { id: tournamentId, organizerUserId: request.auth!.userId },
+          select: { id: true, title: true, status: true, prizePaisa: true, prizeStatus: true, prizeRecipientUserId: true, winnerTeamName: true },
+        });
+        if (!tournament) throw new HttpError(404, 'TOURNAMENT_NOT_FOUND', 'The tournament was not found.');
+        if (tournament.status !== 'COMPLETED') throw new HttpError(409, 'TOURNAMENT_NOT_COMPLETED', 'Complete the tournament and choose a winner before paying the prize.');
+        if (tournament.prizePaisa <= 0) throw new HttpError(409, 'NO_PRIZE', 'This tournament has no prize to pay.');
+        if (tournament.prizeStatus === 'PAID') throw new HttpError(409, 'PRIZE_ALREADY_PAID', 'The prize has already been paid.');
+        let recipientUserId = tournament.prizeRecipientUserId;
+        let winnerTeamName = tournament.winnerTeamName;
+        if (parsed.data.winnerTeamName) {
+          const chosen = await tx.tournamentParticipant.findFirst({
+            where: { tournamentId, status: 'REGISTERED', teamName: parsed.data.winnerTeamName }, select: { userId: true },
+          });
+          if (!chosen) throw new HttpError(400, 'INVALID_WINNER_TEAM', 'The winner must be one of the registered teams.');
+          recipientUserId = chosen.userId;
+          winnerTeamName = parsed.data.winnerTeamName;
+        }
+        if (!recipientUserId && winnerTeamName) {
+          recipientUserId = (await tx.tournamentParticipant.findFirst({
+            where: { tournamentId, status: 'REGISTERED', teamName: winnerTeamName }, select: { userId: true },
+          }))?.userId ?? null;
+        }
+        if (!recipientUserId) throw new HttpError(409, 'PRIZE_WINNER_REQUIRED', 'Choose which registered team won before paying the prize.');
+        const paidAt = new Date();
+        const updated = await tx.tournament.update({ where: { id: tournamentId }, data: {
+          prizeStatus: 'PAID', prizeRecipientUserId: recipientUserId, prizePaidAt: paidAt, winnerTeamName,
+          prizePayoutMethod: parsed.data.method, prizePayoutReference: parsed.data.reference ?? null,
+        } });
+        const methodLabel: Record<string, string> = { CASH: 'cash', BANK_TRANSFER: 'bank transfer', JAZZCASH: 'JazzCash', EASYPAISA: 'Easypaisa', OTHER: 'the agreed method' };
+        const notification = await tx.notification.create({ data: {
+          userId: recipientUserId, type: 'TOURNAMENT', title: 'Prize paid',
+          body: `PKR ${paisaToPKR(tournament.prizePaisa).toLocaleString('en-PK')} for winning ${tournament.title} was sent via ${methodLabel[parsed.data.method]}${parsed.data.reference ? ` (ref ${parsed.data.reference})` : ''}.`,
+          payload: { kind: 'PRIZE_PAID', tournamentId },
+        } });
+        return { tournament: updated, notification };
+      });
+      publish([result.notification]);
+      const tournament = result.tournament;
+      response.status(200).json(apiSuccess({
+        id: tournament.id, prizeStatus: tournament.prizeStatus, prizeRecipientUserId: tournament.prizeRecipientUserId,
+        prizePaidAt: tournament.prizePaidAt?.toISOString() ?? null, prizePayoutMethod: tournament.prizePayoutMethod,
+        prizePayoutReference: tournament.prizePayoutReference,
+      }));
     } catch (error) { next(error); }
   });
 
@@ -970,12 +1513,13 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
         await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "tournaments" WHERE "id" = ${tournamentId}::uuid FOR UPDATE`);
         const tournament = await tx.tournament.findFirst({
           where: { id: tournamentId, organizerUserId: request.auth!.userId, status: { in: ['UPCOMING', 'ACTIVE'] } },
-          select: { id: true },
+          select: { id: true, title: true },
         });
         if (!tournament) throw new HttpError(404, 'TOURNAMENT_NOT_FOUND', 'The tournament was not found or already ended.');
         await tx.tournament.update({ where: { id: tournamentId }, data: { status: 'CANCELLED', registrationOpen: false } });
 
-        const participants = await tx.tournamentParticipant.findMany({ where: { tournamentId, status: 'REGISTERED' }, select: { id: true, paymentStatus: true } });
+        const participants = await tx.tournamentParticipant.findMany({ where: { tournamentId, status: 'REGISTERED' }, select: { id: true, userId: true, paymentStatus: true } });
+        const participantUser = new Map(participants.map(participant => [participant.id, participant.userId]));
         const bookings = await tx.booking.findMany({ where: { tournamentId, status: { notIn: ['CANCELLED', 'COMPLETED'] } }, select: { id: true } });
         const targetPayments = await tx.payment.findMany({
           where: {
@@ -1013,9 +1557,19 @@ export function createCommunityRouter({ prisma, accessSecret, realtime }: Commun
             status: 'CANCELLED', paymentStatus: hasPaid ? 'REFUND_PENDING' : 'FAILED', cancelledAt: new Date(), holdExpiresAt: null,
           } });
         }
-        return { cancelled: true, refundStatus: succeeded.length ? 'REFUND_PENDING' : 'NOT_APPLICABLE' };
+        const refundNotifications = await settleSimulatedRefunds(tx, succeeded.map(payment => payment.id), request.auth!.userId);
+        const playerNotifications = await Promise.all(participants.map(participant => participantUser.get(participant.id)).filter((userId): userId is string => Boolean(userId))
+          .map(userId => tx.notification.create({ data: {
+            userId, type: 'TOURNAMENT', title: `${tournament.title} was cancelled`,
+            body: parsed.data.reason ? `The organizer cancelled it: ${parsed.data.reason}` : 'The organizer cancelled this tournament.',
+            payload: { kind: 'TOURNAMENT_CANCELLED', tournamentId },
+          } })));
+        const refundStatus = !succeeded.length ? 'NOT_APPLICABLE' : refundNotifications.length === succeeded.length ? 'REFUNDED' : 'REFUND_PENDING';
+        return { cancelled: true, refundStatus, notifications: [...refundNotifications, ...playerNotifications] };
       });
-      response.status(200).json(apiSuccess({ ...result, reason: parsed.data.reason ?? null }));
+      const { notifications, ...body } = result;
+      publish(notifications);
+      response.status(200).json(apiSuccess({ ...body, reason: parsed.data.reason ?? null }));
     } catch (error) { next(error); }
   });
 

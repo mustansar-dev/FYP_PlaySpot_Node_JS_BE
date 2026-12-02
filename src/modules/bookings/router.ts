@@ -3,10 +3,14 @@ import { Prisma, type PrismaClient, type PaymentMethod } from '../../generated/p
 import { apiError, apiSuccess } from '../../common/apiResponse.js';
 import { HttpError } from '../../common/httpError.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
-import { bookingCancelSchema, bookingCreateSchema, bookingListQuerySchema, availabilityQuerySchema, walkInCreateSchema } from './schemas.js';
+import {
+  bookingCancelSchema, bookingCreateSchema, bookingListQuerySchema, availabilityQuerySchema, courtBlockCreateSchema,
+  courtBlockListQuerySchema, walkInCreateSchema,
+} from './schemas.js';
 import { bookingDetailsInclude, bookingDto, expirePendingHolds, paisaToPKR, type BookingDetails } from './service.js';
 import { buildSlots, localDateTimeToUtc, localDayBounds, timeToMinutes, utcInstantToLocal, weekdayForDate } from './schedule.js';
 import type { RealtimeHub } from '../../realtime/hub.js';
+import { notificationEvent, settleSimulatedRefunds } from '../payments/service.js';
 
 export interface BookingRouterOptions {
   prisma: PrismaClient;
@@ -150,6 +154,10 @@ async function reserveEquipment(tx: Prisma.TransactionClient, input: {
   });
 }
 
+function courtBlockDto(block: { id: string; startsAt: Date; endsAt: Date; reason: string | null }) {
+  return { id: block.id, startsAt: block.startsAt.toISOString(), endsAt: block.endsAt.toISOString(), reason: block.reason };
+}
+
 export function createBookingRouter({ prisma, accessSecret, onlineProvider, realtime }: BookingRouterOptions): Router {
   const router = Router();
   const authenticate = requireAuth(prisma, accessSecret);
@@ -172,10 +180,11 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
         } },
         select: {
           id: true, name: true, slotDurationMinutes: true, openingTime: true, closingTime: true,
-          availableDays: true, venue: { select: { id: true, name: true, timeZone: true } },
+          availableDays: true, venue: { select: { id: true, name: true, timeZone: true, vendorProfile: { select: { ownerUserId: true } } } },
         },
       });
       if (!court) throw new HttpError(404, 'COURT_NOT_FOUND', 'The court was not found.');
+      const isOwner = court.venue.vendorProfile?.ownerUserId === request.auth!.userId;
       const { date } = parsed.data;
       const bounds = localDayBounds(date, court.venue.timeZone);
       if (!bounds) throw new HttpError(400, 'INVALID_DATE_OR_TIME_ZONE', 'The date or venue timezone is invalid.');
@@ -188,7 +197,8 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
       const [blocks, bookings] = await Promise.all([
         prisma.courtBlock.findMany({
           where: { courtId, startsAt: { lt: bounds.endsAt }, endsAt: { gt: bounds.startsAt } },
-          select: { startsAt: true, endsAt: true },
+          select: { id: true, startsAt: true, endsAt: true, reason: true },
+          orderBy: { startsAt: 'asc' },
         }),
         prisma.booking.findMany({
           where: {
@@ -209,7 +219,12 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
           date: slot.date, startTime: slot.startTime, endTime: slot.endTime,
           startsAt: slot.startsAt.toISOString(), endsAt: slot.endsAt.toISOString(),
           available: slot.available, status: slot.available ? 'AVAILABLE' : 'UNAVAILABLE', reason: slot.reason,
+          ...(isOwner && slot.reason === 'BLOCKED' ? {
+            blockId: blocks.find(block => block.startsAt < slot.endsAt && block.endsAt > slot.startsAt)?.id ?? null,
+          } : {}),
         })),
+        // Only the venue owner sees block ids and reasons, so they can unblock times.
+        ...(isOwner ? { blocks: blocks.map(courtBlockDto) } : {}),
       }));
     } catch (error) { next(error); }
   });
@@ -439,10 +454,12 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
         if (![groundFeePaisa, addOnsTotalPaisa, totalPaisa].every(Number.isSafeInteger)) {
           throw new HttpError(400, 'INVALID_PRICE', 'The selected booking total is outside the supported range.');
         }
+        const collected = input.paymentCollected && totalPaisa > 0;
         const created = await tx.booking.create({
           data: {
             venueId: court.venueId, courtId: court.id, createdByUserId: userId,
-            source: 'WALK_IN', status: 'CONFIRMED', paymentMode: 'PAY_AT_VENUE', paymentStatus: totalPaisa === 0 ? 'PAID' : 'DUE_AT_VENUE',
+            source: 'WALK_IN', status: 'CONFIRMED', paymentMode: 'PAY_AT_VENUE',
+            paymentStatus: totalPaisa === 0 || collected ? 'PAID' : 'DUE_AT_VENUE',
             startsAt: start, endsAt: end, timeZone: court.venue.timeZone,
             customerName: input.customerName, customerPhone: input.customerPhone || null,
             groundFeePaisa, addOnsTotalPaisa, totalPaisa, currency: 'PKR', idempotencyKey: idempotencyKey ?? null, holdExpiresAt: null,
@@ -451,12 +468,16 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
         }) as unknown as BookingDetails;
         const payment = totalPaisa > 0 ? await tx.payment.create({ data: {
           userId: null, provider: 'MANUAL', method: 'PAY_AT_VENUE', environment: 'MANUAL', purpose: 'WALK_IN_BOOKING',
-          status: 'DUE_AT_VENUE', amountPaisa: totalPaisa, currency: 'PKR', bookingId: created.id,
-          idempotencyKey: `walk-in:${created.id}:cash`,
+          status: collected ? 'SUCCEEDED' : 'DUE_AT_VENUE', amountPaisa: totalPaisa, currency: 'PKR', bookingId: created.id,
+          idempotencyKey: `walk-in:${created.id}:cash`, ...(collected ? { settledAt: now } : {}),
         } }) : null;
         if (payment) await tx.paymentStatusAudit.create({ data: {
           paymentId: payment.id, actorUserId: userId, previousStatus: null, newStatus: 'DUE_AT_VENUE',
           amountPaisa: totalPaisa, reason: 'WALK_IN_PAYMENT_DUE_AT_VENUE',
+        } });
+        if (payment && collected) await tx.paymentStatusAudit.create({ data: {
+          paymentId: payment.id, actorUserId: userId, previousStatus: 'DUE_AT_VENUE', newStatus: 'SUCCEEDED',
+          amountPaisa: totalPaisa, reason: (input.paymentNote || 'WALK_IN_PAID_AT_COUNTER').slice(0, 500),
         } });
         return { booking: created, payment };
       });
@@ -538,6 +559,80 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
     } catch (error) { next(error); }
   });
 
+  async function requireOwnedCourt(courtId: string, vendorUserId: string) {
+    const court = await prisma.court.findFirst({
+      where: { id: courtId, venue: { deletedAt: null, vendorProfile: { ownerUserId: vendorUserId } } },
+      select: { id: true, name: true, openingTime: true, closingTime: true, venue: { select: { id: true, name: true, timeZone: true } } },
+    });
+    if (!court) throw new HttpError(404, 'COURT_NOT_FOUND', 'The court was not found.');
+    return court;
+  }
+
+  router.get('/vendors/me/courts/:courtId/blocks', authenticate, vendorOnly, async (request, response, next) => {
+    const parsed = courtBlockListQuerySchema.safeParse(request.query);
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const court = await requireOwnedCourt(routeId(request, 'courtId'), request.auth!.userId);
+      const from = parsed.data.from ? localDayBounds(parsed.data.from, court.venue.timeZone)?.startsAt : new Date();
+      const to = parsed.data.to ? localDayBounds(parsed.data.to, court.venue.timeZone)?.endsAt : undefined;
+      if (!from || (parsed.data.to && !to)) throw new HttpError(400, 'INVALID_DATE_OR_TIME_ZONE', 'The date or venue timezone is invalid.');
+      const blocks = await prisma.courtBlock.findMany({
+        where: { courtId: court.id, endsAt: { gt: from }, ...(to ? { startsAt: { lt: to } } : {}) },
+        select: { id: true, startsAt: true, endsAt: true, reason: true }, orderBy: { startsAt: 'asc' }, take: 200,
+      });
+      response.status(200).json(apiSuccess(blocks.map(block => ({ ...courtBlockDto(block), courtId: court.id, timeZone: court.venue.timeZone }))));
+    } catch (error) { next(error); }
+  });
+
+  router.post('/vendors/me/courts/:courtId/blocks', authenticate, vendorOnly, async (request, response, next) => {
+    const parsed = courtBlockCreateSchema.safeParse(request.body);
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const court = await requireOwnedCourt(routeId(request, 'courtId'), request.auth!.userId);
+      const input = parsed.data;
+      const startsAt = localDateTimeToUtc(input.date, input.startTime, court.venue.timeZone);
+      const endsAt = input.endTime === '24:00'
+        ? localDayBounds(input.date, court.venue.timeZone)?.endsAt
+        : localDateTimeToUtc(input.date, input.endTime, court.venue.timeZone);
+      if (!startsAt || !endsAt) throw new HttpError(400, 'INVALID_LOCAL_TIME', 'The selected local time does not exist in the venue timezone.');
+      const now = new Date();
+      if (endsAt <= now) throw new HttpError(409, 'BLOCK_IN_PAST', 'Choose a time that has not ended yet.');
+      const block = await prisma.$transaction(async tx => {
+        // Lock the court so a booking cannot land in the same window while the block is created.
+        await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "courts" WHERE "id" = ${court.id}::uuid FOR UPDATE`);
+        const conflict = await tx.booking.findFirst({
+          where: {
+            courtId: court.id, startsAt: { lt: endsAt }, endsAt: { gt: startsAt },
+            OR: [
+              { status: { in: ['CONFIRMED', 'COMPLETED'] } },
+              { status: 'PENDING_PAYMENT', holdExpiresAt: { gt: now } },
+            ],
+          }, select: { id: true, startsAt: true, customerName: true, source: true },
+        });
+        if (conflict) {
+          throw new HttpError(409, 'BLOCK_CONFLICTS_WITH_BOOKING', 'A booking already uses part of this time. Cancel or move that booking before blocking the court.', [{ bookingId: conflict.id }]);
+        }
+        const overlap = await tx.courtBlock.findFirst({ where: { courtId: court.id, startsAt: { lt: endsAt }, endsAt: { gt: startsAt } }, select: { id: true } });
+        if (overlap) throw new HttpError(409, 'BLOCK_OVERLAPS', 'Part of this time is already blocked.', [{ blockId: overlap.id }]);
+        return tx.courtBlock.create({
+          data: { courtId: court.id, startsAt, endsAt, reason: input.reason || null, createdById: request.auth!.userId },
+          select: { id: true, startsAt: true, endsAt: true, reason: true },
+        });
+      });
+      response.status(201).json(apiSuccess({ ...courtBlockDto(block), courtId: court.id, timeZone: court.venue.timeZone }));
+    } catch (error) { next(error); }
+  });
+
+  router.delete('/vendors/me/courts/:courtId/blocks/:blockId', authenticate, vendorOnly, async (request, response, next) => {
+    try {
+      const court = await requireOwnedCourt(routeId(request, 'courtId'), request.auth!.userId);
+      const blockId = routeId(request, 'blockId');
+      const removed = await prisma.courtBlock.deleteMany({ where: { id: blockId, courtId: court.id } });
+      if (!removed.count) throw new HttpError(404, 'BLOCK_NOT_FOUND', 'The blocked time was not found.');
+      response.status(200).json(apiSuccess({ id: blockId, removed: true }));
+    } catch (error) { next(error); }
+  });
+
   router.post('/bookings/:bookingId/cancel', authenticate, async (request, response, next) => {
     const parsed = bookingCancelSchema.safeParse(request.body ?? {});
     if (!parsed.success) { invalid(response, parsed.error.issues); return; }
@@ -598,9 +693,16 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
             cancelledAt: now, holdExpiresAt: null,
           }, include: bookingDetailsInclude,
         });
-        return updated;
+        const refundNotifications = await settleSimulatedRefunds(tx, settled.map(payment => payment.id), request.auth!.userId);
+        const fresh = refundNotifications.length
+          ? await tx.booking.findUnique({ where: { id: bookingId }, include: bookingDetailsInclude }) ?? updated
+          : updated;
+        return { booking: fresh, refundNotifications };
       });
-      response.status(200).json(apiSuccess({ booking: bookingDto(result), refundStatus: result.paymentStatus === 'REFUND_PENDING' ? 'REFUND_PENDING' : 'NOT_APPLICABLE' }));
+      result.refundNotifications.forEach(notification => realtime?.publishNotification(notificationEvent(notification)));
+      const refundStatus = result.booking.paymentStatus === 'REFUND_PENDING' ? 'REFUND_PENDING'
+        : ['REFUNDED', 'CASH_REFUNDED'].includes(result.booking.paymentStatus) ? 'REFUNDED' : 'NOT_APPLICABLE';
+      response.status(200).json(apiSuccess({ booking: bookingDto(result.booking), refundStatus }));
     } catch (error) { next(error); }
   });
 

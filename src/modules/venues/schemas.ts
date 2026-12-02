@@ -127,3 +127,11 @@ export const nearbyVenuesQuerySchema = listVenuesQuerySchema.extend({
 
 export type VenueCreateInput = z.infer<typeof venueCreateSchema>;
 export type CourtInput = z.infer<typeof courtCreateSchema>;
+
+export const reviewReplySchema = z.object({ reply: z.string().trim().min(1).max(1000) }).strict();
+export const vendorReviewListQuerySchema = z.object({
+  venueId: z.string().uuid().optional(),
+  replied: z.enum(['yes', 'no']).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+});

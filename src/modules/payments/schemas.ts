@@ -44,3 +44,15 @@ export const transferListQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(50).default(20),
 });
+
+export const refundListQuerySchema = z.object({
+  status: z.enum(['pending', 'completed']).default('pending'),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+});
+
+export const refundCompleteSchema = z.object({
+  method: z.enum(['ORIGINAL_METHOD', 'BANK_TRANSFER', 'CASH', 'JAZZCASH', 'EASYPAISA', 'OTHER']),
+  reference: z.string().trim().min(1).max(120).optional(),
+  note: z.string().trim().max(500).optional(),
+}).strict();

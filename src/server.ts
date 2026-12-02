@@ -7,6 +7,7 @@ import { createPaymentGateway } from './integrations/payments/provider.js';
 import { LocalPaymentReceiptStorage, SupabasePaymentReceiptStorage } from './modules/payments/storage.js';
 import { RealtimeHub } from './realtime/hub.js';
 import { attachSocketServer } from './realtime/socket.js';
+import { createMailer, describeMailError } from './integrations/email/mailer.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -24,6 +25,18 @@ async function main(): Promise<void> {
     },
   });
   const realtime = new RealtimeHub();
+  const mailer = createMailer({
+    nodeEnv: config.NODE_ENV, host: config.SMTP_HOST, port: config.SMTP_PORT,
+    secure: config.SMTP_SECURE ? config.SMTP_SECURE === 'true' : undefined,
+    user: config.SMTP_USER, pass: config.SMTP_PASS, from: config.MAIL_FROM,
+  });
+  if (!mailer) console.warn('Email is not configured (SMTP_HOST, SMTP_USER, SMTP_PASS): password reset is unavailable until it is.');
+  else if (mailer.mode === 'log') console.info(mailer.notice);
+  else {
+    mailer.verify?.()
+      .then(() => console.info(`${mailer.notice} Sign-in OK, password reset emails will be delivered.`))
+      .catch(error => console.warn(`Email sign-in failed: ${describeMailError(error, config.SMTP_HOST)}`));
+  }
   const app = createApp({
     apiPrefix: config.API_PREFIX,
     allowedOrigins: config.allowedOrigins,
@@ -32,11 +45,17 @@ async function main(): Promise<void> {
       prisma,
       accessSecret: config.JWT_ACCESS_SECRET!,
       refreshSecret: config.JWT_REFRESH_SECRET!,
+      mailer,
+      refreshCookie: {
+        sameSite: config.REFRESH_COOKIE_SAMESITE,
+        secure: config.REFRESH_COOKIE_SECURE ? config.REFRESH_COOKIE_SECURE === 'true' : config.NODE_ENV === 'production',
+      },
     },
     venues: {
       prisma,
       accessSecret: config.JWT_ACCESS_SECRET!,
       allowPendingVendorPublish: config.NODE_ENV === 'development',
+      realtime,
       ...(config.SUPABASE_URL && config.SUPABASE_SERVICE_ROLE_KEY ? {
         storage: new SupabaseVenueStorage(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY, config.SUPABASE_STORAGE_BUCKET),
       } : {}),
@@ -51,6 +70,7 @@ async function main(): Promise<void> {
       prisma,
       accessSecret: config.JWT_ACCESS_SECRET!,
       gateway,
+      realtime,
       nodeEnv: config.NODE_ENV,
       ...(config.SUPABASE_URL && config.SUPABASE_SERVICE_ROLE_KEY ? {
         storage: new SupabasePaymentReceiptStorage(
@@ -62,7 +82,7 @@ async function main(): Promise<void> {
     },
     community: { prisma, accessSecret: config.JWT_ACCESS_SECRET!, realtime },
     analytics: { prisma, accessSecret: config.JWT_ACCESS_SECRET! },
-    notifications: { prisma, accessSecret: config.JWT_ACCESS_SECRET! },
+    notifications: { prisma, accessSecret: config.JWT_ACCESS_SECRET!, realtime },
     maps: config.GEOAPIFY_API_KEY ? { geoapifyApiKey: config.GEOAPIFY_API_KEY } : {},
   });
   const server = createServer(app);

@@ -6,12 +6,12 @@ export const bookingDetailsInclude = {
   court: { select: { name: true } },
   customer: { select: { id: true, name: true } },
   items: true,
-  payments: { select: { id: true, userId: true, method: true, status: true, amountPaisa: true, purpose: true } },
+  payments: { select: { id: true, userId: true, method: true, status: true, amountPaisa: true, purpose: true, refundMethod: true, refundReference: true, refundedAt: true } },
   participants: {
     include: {
       user: { select: { id: true, name: true } },
       contribution: { include: {
-        payments: { select: { id: true, userId: true, method: true, status: true, amountPaisa: true, purpose: true } },
+        payments: { select: { id: true, userId: true, method: true, status: true, amountPaisa: true, purpose: true, refundMethod: true, refundReference: true, refundedAt: true } },
       } },
     },
     orderBy: { joinedAt: 'asc' },
@@ -92,6 +92,8 @@ export function bookingDto(booking: BookingDetails) {
     ].map(payment => ({
       id: payment.id, userId: payment.userId, method: payment.method, status: payment.status,
       amountPaisa: payment.amountPaisa, amountPKR: paisaToPKR(payment.amountPaisa), purpose: payment.purpose,
+      refundMethod: payment.refundMethod ?? null, refundReference: payment.refundReference ?? null,
+      refundedAt: payment.refundedAt?.toISOString() ?? null,
     })),
     createdAt: booking.createdAt.toISOString(),
   };

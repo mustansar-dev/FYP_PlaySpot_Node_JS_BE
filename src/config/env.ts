@@ -39,6 +39,17 @@ const envSchema = z.object({
   SAFEPAY_WEBHOOK_SECRET: z.string().optional(),
   SAFEPAY_RETURN_URL: optionalUrl,
   SAFEPAY_CANCEL_URL: optionalUrl,
+  // Password-reset email. Any SMTP provider works (Gmail app password, Brevo, Resend, Mailtrap, ...).
+  // Without SMTP_HOST, development and test print reset emails to the server console instead.
+  SMTP_HOST: z.preprocess(value => value === '' ? undefined : value, z.string().trim().min(1).optional()),
+  SMTP_PORT: z.preprocess(value => value === '' ? undefined : value, z.coerce.number().int().min(1).max(65535).optional()),
+  SMTP_SECURE: z.preprocess(value => value === '' ? undefined : value, z.enum(['true', 'false']).optional()),
+  SMTP_USER: z.preprocess(value => value === '' ? undefined : value, z.string().optional()),
+  SMTP_PASS: z.preprocess(value => value === '' ? undefined : value, z.string().optional()),
+  MAIL_FROM: z.preprocess(value => value === '' ? undefined : value, z.string().trim().min(3).optional()),
+  // Web sessions keep the rotating refresh token in an HttpOnly cookie.
+  REFRESH_COOKIE_SAMESITE: z.enum(['lax', 'strict', 'none']).default('lax'),
+  REFRESH_COOKIE_SECURE: z.preprocess(value => value === '' ? undefined : value, z.enum(['true', 'false']).optional()),
 });
 
 export type AppConfig = z.infer<typeof envSchema> & { allowedOrigins: string[] };
@@ -66,6 +77,10 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   if (result.data.NODE_ENV === 'production' && result.data.PAYMENT_PROVIDER === 'development_mock') {
     throw new Error('Invalid environment configuration: PAYMENT_PROVIDER=development_mock is not allowed in production.');
+  }
+
+  if (result.data.REFRESH_COOKIE_SAMESITE === 'none' && result.data.REFRESH_COOKIE_SECURE === 'false') {
+    throw new Error('Invalid environment configuration: REFRESH_COOKIE_SAMESITE=none requires a secure cookie.');
   }
 
   if (result.data.MIGRATOR_DATABASE_URL && result.data.DATABASE_URL === result.data.MIGRATOR_DATABASE_URL) {

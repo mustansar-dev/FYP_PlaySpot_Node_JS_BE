@@ -8,12 +8,14 @@ import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { expirePendingHolds } from '../bookings/service.js';
 import { PaymentGateway } from '../../integrations/payments/provider.js';
 import {
-  paymentDetailsInclude, paymentDto, reconcileBookingPaymentState, relatedBooking, transitionPaymentInTransaction,
-  relatedTournament, type PaymentDetails,
+  completeRefundInTransaction, notificationEvent, paymentDetailsInclude, paymentDto, reconcileBookingPaymentState,
+  relatedBooking, transitionPaymentInTransaction, relatedTournament, type PaymentDetails,
 } from './service.js';
+import type { RealtimeHub } from '../../realtime/hub.js';
 import {
   cashReceiptSchema, contributionCreateSchema, mockPaymentResultSchema, paymentInstructionsSchema,
-  receiptConfirmSchema, receiptUploadSchema, rejectTransferSchema, transferListQuerySchema,
+  receiptConfirmSchema, receiptUploadSchema, refundCompleteSchema, refundListQuerySchema, rejectTransferSchema,
+  transferListQuerySchema,
 } from './schemas.js';
 import {
   MAX_RECEIPT_BYTES, UnconfiguredPaymentReceiptStorage, validateReceiptContent, validateReceiptFile,
@@ -26,6 +28,7 @@ export interface PaymentRouterOptions {
   gateway: PaymentGateway;
   storage?: PaymentReceiptStorage;
   nodeEnv: 'development' | 'test' | 'production';
+  realtime?: RealtimeHub;
 }
 
 const ACTIVE_PAYMENT_STATUSES = ['PENDING', 'PROCESSING', 'DUE_AT_VENUE', 'AWAITING_TRANSFER', 'PROOF_SUBMITTED'] as const;
@@ -64,6 +67,9 @@ function mapPaymentError(error: unknown): unknown {
   }
   if (error instanceof Error && error.message === 'PAYMENT_STATE_TRANSITION_INVALID') {
     return new HttpError(409, 'PAYMENT_STATE_CONFLICT', 'This payment is no longer in a state that can be changed.');
+  }
+  if (error instanceof Error && error.message === 'PAYMENT_REFUND_NOT_PENDING') {
+    return new HttpError(409, 'REFUND_NOT_PENDING', 'This payment is not waiting for a refund.');
   }
   if (error instanceof Error && error.message === 'PAYMENT_NOT_FOUND') {
     return new HttpError(404, 'PAYMENT_NOT_FOUND', 'The payment was not found.');
@@ -196,7 +202,7 @@ async function transitionPayment(prisma: PrismaClient, input: {
 }
 
 export function createPaymentRouter({
-  prisma, accessSecret, gateway, storage = new UnconfiguredPaymentReceiptStorage(), nodeEnv,
+  prisma, accessSecret, gateway, storage = new UnconfiguredPaymentReceiptStorage(), nodeEnv, realtime,
 }: PaymentRouterOptions): Router {
   const router = Router();
   const authenticate = requireAuth(prisma, accessSecret);
@@ -234,7 +240,7 @@ export function createPaymentRouter({
     return payment;
   }
 
-  async function listOwnedPayments(method: 'BANK_TRANSFER' | 'PAY_AT_VENUE', status: 'PROOF_SUBMITTED' | 'DUE_AT_VENUE', vendorUserId: string, page: number, limit: number) {
+  async function listOwnedPayments(method: 'BANK_TRANSFER' | 'PAY_AT_VENUE' | null, status: 'PROOF_SUBMITTED' | 'DUE_AT_VENUE' | 'REFUND_PENDING' | 'REFUNDED', vendorUserId: string, page: number, limit: number) {
     const baseQuery = Prisma.sql`
       FROM "payments" p
       LEFT JOIN "bookings" direct_booking ON direct_booking."id" = p."booking_id"
@@ -246,11 +252,11 @@ export function createPaymentRouter({
       INNER JOIN "venues" v ON v."id" = COALESCE(direct_booking."venue_id", participant_booking."venue_id", t."venue_id")
       INNER JOIN "vendor_profiles" vp ON vp."id" = v."vendor_profile_id"
       WHERE vp."owner_user_id" = ${vendorUserId}::uuid
-        AND p."method" = ${method}::"payment_method"
+        ${method ? Prisma.sql`AND p."method" = ${method}::"payment_method"` : Prisma.empty}
         AND p."status" = ${status}::"payment_status"
     `;
     const [idRows, countRows] = await Promise.all([
-      prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT p."id" ${baseQuery} ORDER BY p."created_at" DESC LIMIT ${limit} OFFSET ${(page - 1) * limit}`),
+      prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT p."id" ${baseQuery} ORDER BY ${status === 'REFUNDED' ? Prisma.sql`p."refunded_at" DESC NULLS LAST,` : Prisma.empty} p."updated_at" DESC, p."created_at" DESC LIMIT ${limit} OFFSET ${(page - 1) * limit}`),
       prisma.$queryRaw<Array<{ total: bigint }>>(Prisma.sql`SELECT COUNT(*)::bigint AS "total" ${baseQuery}`),
     ]);
     const ids = idRows.map(row => row.id);
@@ -633,6 +639,54 @@ export function createPaymentRouter({
         iban: instructions.iban, accountNumber: instructions.accountNumber, instructions: instructions.instructions,
       }));
     } catch (error) { next(error); }
+  });
+
+  function vendorPaymentItem(payment: PaymentDetails) {
+    const booking = relatedBooking(payment);
+    const tournament = relatedTournament(payment);
+    const participant = payment.tournamentParticipant;
+    return {
+      payment: paymentDto(payment),
+      payer: payment.user ? { id: payment.user.id, name: payment.user.name } : null,
+      booking: booking ? {
+        id: booking.id, venueId: booking.venue.id, venueName: booking.venue.name,
+        courtId: booking.court.id, courtName: booking.court.name, customerName: booking.customerName,
+        status: booking.status, source: booking.source,
+        startsAt: booking.startsAt.toISOString(), endsAt: booking.endsAt.toISOString(),
+      } : null,
+      tournament: tournament ? {
+        id: tournament.id, title: tournament.title, venueName: tournament.venue.name, status: tournament.status,
+        teamName: participant?.teamName ?? null, teamStatus: participant?.status ?? null,
+        startsAt: tournament.startsAt.toISOString(),
+      } : null,
+    };
+  }
+
+  router.get('/vendors/me/payments/refunds', authenticate, vendorOnly, async (request, response, next) => {
+    const parsed = refundListQuerySchema.safeParse(request.query);
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const { page, limit, status } = parsed.data;
+      const { payments, total } = await listOwnedPayments(null, status === 'completed' ? 'REFUNDED' : 'REFUND_PENDING', request.auth!.userId, page, limit);
+      response.status(200).json(apiSuccess(payments.map(vendorPaymentItem), { page, limit, total }));
+    } catch (error) { next(error); }
+  });
+
+  router.post('/vendors/me/payments/:paymentId/refund', authenticate, vendorOnly, async (request, response, next) => {
+    const parsed = refundCompleteSchema.safeParse(request.body ?? {});
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const payment = await requireVendorOwnedPayment(routeId(request, 'paymentId'), request.auth!.userId);
+      if (payment.status !== 'REFUND_PENDING' && payment.status !== 'REFUNDED') {
+        throw new HttpError(409, 'REFUND_NOT_PENDING', 'This payment is not waiting for a refund.');
+      }
+      const result = await prisma.$transaction(tx => completeRefundInTransaction(tx, {
+        paymentId: payment.id, actorUserId: request.auth!.userId, method: parsed.data.method,
+        reference: parsed.data.reference ?? null, note: parsed.data.note ?? null,
+      }));
+      if (result.notification) realtime?.publishNotification(notificationEvent(result.notification));
+      response.status(200).json(apiSuccess({ ...vendorPaymentItem(result.payment), refunded: result.changed }));
+    } catch (error) { next(mapPaymentError(error)); }
   });
 
   router.get('/vendors/me/payments/transfers', authenticate, vendorOnly, async (request, response, next) => {

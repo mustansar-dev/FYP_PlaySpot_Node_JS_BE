@@ -7,15 +7,31 @@ import { findNearbyVenueIds, setVenuePoint } from './spatialRepository.js';
 import {
   courtCreateSchema, courtUpdateSchema, equipmentCreateSchema, equipmentUpdateSchema,
   listVenuesQuerySchema, mediaConfirmSchema, mediaUploadSchema, nearbyVenuesQuerySchema,
-  reviewCreateSchema, reviewUpdateSchema, venueCreateSchema, venueUpdateSchema,
+  reviewCreateSchema, reviewReplySchema, reviewUpdateSchema, vendorReviewListQuerySchema, venueCreateSchema,
+  venueUpdateSchema,
 } from './schemas.js';
 import { UnconfiguredVenueStorage, validateMedia, type VenueStorage } from './storage.js';
+import type { RealtimeHub } from '../../realtime/hub.js';
+import { notificationEvent } from '../payments/service.js';
 
 export interface VenueRouterOptions {
   prisma: PrismaClient;
   accessSecret: string;
   storage?: VenueStorage;
   allowPendingVendorPublish?: boolean;
+  realtime?: RealtimeHub;
+}
+
+function reviewDto(item: {
+  id: string; bookingId: string; venueId: string; stars: number; comment: string; createdAt: Date; updatedAt?: Date;
+  vendorReply: string | null; vendorRepliedAt: Date | null; player: { name: string };
+}) {
+  return {
+    id: item.id, bookingId: item.bookingId, venueId: item.venueId, playerName: item.player.name,
+    stars: item.stars, comment: item.comment, createdAt: item.createdAt,
+    ...(item.updatedAt ? { updatedAt: item.updatedAt } : {}),
+    vendorReply: item.vendorReply, vendorRepliedAt: item.vendorRepliedAt,
+  };
 }
 
 const venueInclude = {
@@ -115,7 +131,7 @@ function isUniqueViolation(error: unknown): boolean {
 }
 
 export function createVenueRouter({
-  prisma, accessSecret, storage = new UnconfiguredVenueStorage(), allowPendingVendorPublish = false,
+  prisma, accessSecret, storage = new UnconfiguredVenueStorage(), allowPendingVendorPublish = false, realtime,
 }: VenueRouterOptions): Router {
   const router = Router();
   const authenticate = requireAuth(prisma, accessSecret);
@@ -146,7 +162,7 @@ export function createVenueRouter({
   async function ownedVenue(venueId: string, ownerUserId: string) {
     const venue = await prisma.venue.findFirst({
       where: { id: venueId, deletedAt: null, vendorProfile: { ownerUserId } },
-      select: { id: true, vendorProfileId: true, published: true },
+      select: { id: true, name: true, vendorProfileId: true, published: true },
     });
     if (!venue) throw new HttpError(404, 'VENUE_NOT_FOUND', 'The venue was not found.');
     return venue;
@@ -661,7 +677,7 @@ export function createVenueRouter({
         prisma.review.aggregate({ where: { venueId }, _avg: { stars: true }, _count: { _all: true } }),
       ]);
       response.status(200).json(apiSuccess({
-        items: reviews.map(item => ({ id: item.id, bookingId: item.bookingId, venueId, playerName: item.player.name, stars: item.stars, comment: item.comment, createdAt: item.createdAt })),
+        items: reviews.map(reviewDto),
         ratingAverage: aggregate._avg.stars ?? 0, ratingCount: aggregate._count._all,
       }));
     } catch (error) { next(error); }
@@ -688,10 +704,7 @@ export function createVenueRouter({
         if (isUniqueViolation(error)) throw new HttpError(409, 'REVIEW_ALREADY_EXISTS', 'A review has already been submitted for this booking.');
         throw error;
       }
-      response.status(201).json(apiSuccess({
-        id: review.id, bookingId: review.bookingId, venueId, playerName: review.player.name,
-        stars: review.stars, comment: review.comment, createdAt: review.createdAt,
-      }));
+      response.status(201).json(apiSuccess(reviewDto(review)));
     } catch (error) { next(error); }
   });
 
@@ -707,10 +720,77 @@ export function createVenueRouter({
         ...(parsed.data.stars !== undefined ? { stars: parsed.data.stars } : {}),
         ...(parsed.data.comment !== undefined ? { comment: parsed.data.comment } : {}),
       }, include: { player: { select: { name: true } } } });
+      response.status(200).json(apiSuccess(reviewDto(updated)));
+    } catch (error) { next(error); }
+  });
+
+  router.get('/vendors/me/reviews', authenticate, vendorOnly, async (request, response, next) => {
+    const parsed = vendorReviewListQuerySchema.safeParse(request.query);
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const { page, limit, venueId, replied } = parsed.data;
+      const scope: Prisma.ReviewWhereInput = {
+        venue: { deletedAt: null, vendorProfile: { ownerUserId: request.auth!.userId } },
+        ...(venueId ? { venueId } : {}),
+      };
+      const where: Prisma.ReviewWhereInput = {
+        ...scope,
+        ...(replied === 'yes' ? { vendorReply: { not: null } } : replied === 'no' ? { vendorReply: null } : {}),
+      };
+      const [items, total, aggregate, unanswered] = await Promise.all([
+        prisma.review.findMany({
+          where, include: { player: { select: { name: true } }, venue: { select: { id: true, name: true } } },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * limit, take: limit,
+        }),
+        prisma.review.count({ where }),
+        prisma.review.aggregate({ where: scope, _avg: { stars: true }, _count: { _all: true } }),
+        prisma.review.count({ where: { ...scope, vendorReply: null } }),
+      ]);
       response.status(200).json(apiSuccess({
-        id: updated.id, bookingId: updated.bookingId, venueId, playerName: updated.player.name,
-        stars: updated.stars, comment: updated.comment, createdAt: updated.createdAt, updatedAt: updated.updatedAt,
-      }));
+        items: items.map(item => ({ ...reviewDto(item), venueName: item.venue.name })),
+        ratingAverage: aggregate._avg.stars ?? 0, ratingCount: aggregate._count._all, unansweredCount: unanswered,
+      }, { page, limit, total }));
+    } catch (error) { next(error); }
+  });
+
+  router.put('/venues/:venueId/reviews/:reviewId/reply', authenticate, vendorOnly, async (request, response, next) => {
+    const parsed = reviewReplySchema.safeParse(request.body);
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const venueId = routeId(request, 'venueId');
+      const reviewId = routeId(request, 'reviewId');
+      const venue = await ownedVenue(venueId, request.auth!.userId);
+      const existing = await prisma.review.findFirst({ where: { id: reviewId, venueId }, select: { id: true, vendorReply: true, playerUserId: true } });
+      if (!existing) throw new HttpError(404, 'REVIEW_NOT_FOUND', 'The review was not found.');
+      const result = await prisma.$transaction(async tx => {
+        const updated = await tx.review.update({
+          where: { id: reviewId }, data: { vendorReply: parsed.data.reply, vendorRepliedAt: new Date() },
+          include: { player: { select: { name: true } } },
+        });
+        const notification = await tx.notification.create({ data: {
+          userId: existing.playerUserId, type: 'REVIEW',
+          title: existing.vendorReply ? `${venue.name} updated their reply` : `${venue.name} replied to your review`,
+          body: parsed.data.reply.slice(0, 900),
+          payload: { kind: 'REVIEW_REPLY', venueId, reviewId },
+        } });
+        return { updated, notification };
+      });
+      realtime?.publishNotification(notificationEvent(result.notification));
+      response.status(200).json(apiSuccess(reviewDto(result.updated)));
+    } catch (error) { next(error); }
+  });
+
+  router.delete('/venues/:venueId/reviews/:reviewId/reply', authenticate, vendorOnly, async (request, response, next) => {
+    try {
+      const venueId = routeId(request, 'venueId');
+      const reviewId = routeId(request, 'reviewId');
+      await ownedVenue(venueId, request.auth!.userId);
+      const existing = await prisma.review.findFirst({ where: { id: reviewId, venueId }, select: { id: true } });
+      if (!existing) throw new HttpError(404, 'REVIEW_NOT_FOUND', 'The review was not found.');
+      const updated = await prisma.review.update({
+        where: { id: reviewId }, data: { vendorReply: null, vendorRepliedAt: null }, include: { player: { select: { name: true } } },
+      });
+      response.status(200).json(apiSuccess(reviewDto(updated)));
     } catch (error) { next(error); }
   });
 

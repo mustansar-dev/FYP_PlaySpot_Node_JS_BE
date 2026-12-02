@@ -22,6 +22,9 @@ function setup(options: { senderIsMember?: boolean; kind?: 'GAME_ROOM' | 'VENUE_
       })),
       update: vi.fn(async () => { writes.push('conversation-updated'); return {}; }),
     },
+    conversationMember: {
+      update: vi.fn(async () => { writes.push('sender-read'); return {}; }),
+    },
     message: {
       create: vi.fn(async () => {
         writes.push('message-created');

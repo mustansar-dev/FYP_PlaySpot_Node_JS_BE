@@ -77,6 +77,9 @@ export function attachSocketServer(input: {
   input.realtime.on('chat:message:new', (event: { conversationId: string; message: unknown }) => {
     io.to(`conversation:${event.conversationId}`).emit('chat:message:new', event.message);
   });
+  input.realtime.on('chat:read', (event: { conversationId: string; userId: string; lastReadAt: string }) => {
+    io.to(`conversation:${event.conversationId}`).emit('chat:read', event);
+  });
   input.realtime.on('notification:new', (event: { userId: string; notification: unknown }) => {
     io.to(`user:${event.userId}`).emit('notification:new', event.notification);
   });

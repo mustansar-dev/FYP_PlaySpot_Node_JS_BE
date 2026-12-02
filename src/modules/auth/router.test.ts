@@ -26,6 +26,10 @@ function setup() {
       create: vi.fn(async () => ({ id: 'token-1' })), findUnique: vi.fn(), updateMany: vi.fn(async () => ({ count: 1 })),
     },
     userSport: { deleteMany: vi.fn(), createMany: vi.fn() },
+    userAvatar: {
+      upsert: vi.fn(async () => ({})), deleteMany: vi.fn(async () => ({ count: 1 })),
+      findUnique: vi.fn(async () => null),
+    },
     vendorProfile: { findUnique: vi.fn(), update: vi.fn() },
   } as unknown as PrismaClient;
   const app = express();
@@ -161,5 +165,46 @@ describe('authentication routes', () => {
     const { app } = setup();
     expect((await request(app).get('/api/v1/auth/me')).status).toBe(401);
     expect((await request(app).get('/api/v1/auth/me').set('Authorization', 'Bearer invalid')).status).toBe(401);
+  });
+});
+
+describe('profile preferences and photos', () => {
+  const pngBase64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]).toString('base64');
+
+  it('saves a theme preference case-insensitively and rejects unknown themes', async () => {
+    const { app, prisma, user } = setup();
+    const token = createAccessToken(user.id, 'PLAYER', accessSecret);
+    const bad = await request(app).patch('/api/v1/users/me').set('Authorization', `Bearer ${token}`).send({ themePreference: 'purple' });
+    expect(bad.status).toBe(400);
+    const response = await request(app).patch('/api/v1/users/me').set('Authorization', `Bearer ${token}`).send({ themePreference: 'dark' });
+    expect(response.status).toBe(200);
+    expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: { themePreference: 'DARK' } }));
+  });
+
+  it('stores a validated profile photo and exposes a versioned avatar path', async () => {
+    const { app, prisma, user } = setup();
+    const updatedAt = new Date('2026-12-02T10:00:00.000Z');
+    vi.mocked(prisma.user.update).mockResolvedValueOnce({ ...user, avatarUpdatedAt: updatedAt } as never);
+    const token = createAccessToken(user.id, 'PLAYER', accessSecret);
+    const mismatch = await request(app).put('/api/v1/users/me/avatar').set('Authorization', `Bearer ${token}`).send({ mimeType: 'image/jpeg', data: pngBase64 });
+    expect(mismatch.status).toBe(400);
+    expect(prisma.userAvatar.upsert).not.toHaveBeenCalled();
+    const response = await request(app).put('/api/v1/users/me/avatar').set('Authorization', `Bearer ${token}`).send({ mimeType: 'image/png', data: pngBase64 });
+    expect(response.status).toBe(200);
+    expect(prisma.userAvatar.upsert).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: user.id } }));
+    expect(response.body.data.avatarPath).toBe(`/users/${user.id}/avatar?v=${updatedAt.getTime()}`);
+  });
+
+  it('serves a stored profile photo with its content type', async () => {
+    const { app, prisma } = setup();
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    vi.mocked(prisma.userAvatar.findUnique).mockResolvedValueOnce({ mimeType: 'image/png', data: new Uint8Array(bytes), updatedAt: new Date() } as never);
+    const response = await request(app).get(`/api/v1/users/${userId}/avatar`);
+    expect(response.status).toBe(200);
+    expect(response.headers['content-type']).toBe('image/png');
+    expect(Buffer.from(response.body).equals(bytes)).toBe(true);
+    const missing = await request(app).get(`/api/v1/users/${userId}/avatar`);
+    expect(missing.status).toBe(404);
   });
 });

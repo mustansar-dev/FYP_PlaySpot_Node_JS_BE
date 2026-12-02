@@ -2,6 +2,8 @@ export interface ApiMeta {
   page?: number;
   limit?: number;
   total?: number;
+  hasMore?: boolean;
+  [key: string]: unknown;
 }
 
 export interface ApiSuccess<T> {
