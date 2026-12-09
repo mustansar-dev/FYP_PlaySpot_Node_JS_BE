@@ -307,11 +307,12 @@ model PasswordResetCode {
 }
 
 model UserAvatar {
-  userId    String   @id @map("user_id") @db.Uuid
-  mimeType  String   @map("mime_type") @db.VarChar(40)
-  data      Bytes
-  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId      String   @id @map("user_id") @db.Uuid
+  mimeType    String   @map("mime_type") @db.VarChar(40)
+  data        Bytes?
+  storagePath String?  @unique @map("storage_path") @db.VarChar(500)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("user_avatars")
 }
@@ -827,15 +828,16 @@ model Message {
 }
 
 model MessageAttachment {
-  id        String         @id @default(uuid()) @db.Uuid
-  messageId String         @map("message_id") @db.Uuid
-  kind      AttachmentKind
-  mimeType  String         @map("mime_type") @db.VarChar(120)
-  fileName  String         @map("file_name") @db.VarChar(255)
-  sizeBytes Int            @map("size_bytes")
-  data      Bytes
-  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
-  message   Message        @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  id          String         @id @default(uuid()) @db.Uuid
+  messageId   String         @map("message_id") @db.Uuid
+  kind        AttachmentKind
+  mimeType    String         @map("mime_type") @db.VarChar(120)
+  fileName    String         @map("file_name") @db.VarChar(255)
+  sizeBytes   Int            @map("size_bytes")
+  data        Bytes?
+  storagePath String?        @unique @map("storage_path") @db.VarChar(500)
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  message     Message        @relation(fields: [messageId], references: [id], onDelete: Cascade)
 
   @@index([messageId])
   @@map("message_attachments")

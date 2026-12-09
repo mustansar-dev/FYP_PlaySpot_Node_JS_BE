@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HttpError } from '../../common/httpError.js';
-import { LocalPaymentReceiptStorage, MAX_RECEIPT_BYTES, validateReceiptContent, validateReceiptFile } from './storage.js';
+import { LocalPaymentReceiptStorage, MAX_RECEIPT_BYTES, detectReceiptMimeType, validateReceiptContent, validateReceiptFile } from './storage.js';
 
 describe('bank transfer receipt validation', () => {
   it('accepts only matching PDF/JPEG/PNG file metadata within the five-megabyte limit', () => {
@@ -35,6 +35,13 @@ describe('bank transfer receipt validation', () => {
       await storage.deleteObject(stored.storagePath);
       expect(await storage.getObjectInfo(stored.storagePath)).toEqual({ exists: false });
     } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it('detects real PDF, JPEG and PNG signatures even when the browser MIME is unreliable', () => {
+    expect(detectReceiptMimeType(Buffer.from('%PDF-1.7\n'))).toBe('application/pdf');
+    expect(detectReceiptMimeType(Buffer.from([0xff, 0xd8, 0xff, 0xd9]))).toBe('image/jpeg');
+    expect(detectReceiptMimeType(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe('image/png');
+    expect(() => detectReceiptMimeType(Buffer.from('not a receipt'))).toThrowError(HttpError);
   });
 
   it('rejects receipt bytes that do not match the claimed image type', () => {

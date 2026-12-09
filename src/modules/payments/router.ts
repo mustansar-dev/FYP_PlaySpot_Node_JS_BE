@@ -18,7 +18,7 @@ import {
   transferListQuerySchema,
 } from './schemas.js';
 import {
-  MAX_RECEIPT_BYTES, UnconfiguredPaymentReceiptStorage, validateReceiptContent, validateReceiptFile,
+  MAX_RECEIPT_BYTES, UnconfiguredPaymentReceiptStorage, detectReceiptMimeType, validateReceiptContent, validateReceiptFile,
   type PaymentReceiptStorage,
 } from './storage.js';
 
@@ -148,6 +148,13 @@ async function recordReceipt(prisma: PrismaClient, storage: PaymentReceiptStorag
   if (!objectInfo.mimeType || objectInfo.mimeType.toLowerCase() !== input.mimeType) {
     throw new HttpError(400, 'RECEIPT_TYPE_MISMATCH', 'The uploaded receipt content type does not match the confirmed file type.');
   }
+  if (storage.readObject) {
+    const contents = await storage.readObject(input.storagePath);
+    if (contents.length !== objectInfo.sizeBytes) {
+      throw new HttpError(400, 'RECEIPT_SIZE_MISMATCH', 'The uploaded receipt size does not match the stored file.');
+    }
+    validateReceiptContent(contents, input.mimeType);
+  }
   const now = new Date();
   return prisma.$transaction(async tx => {
     await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "payments" WHERE "id" = ${input.paymentId}::uuid FOR UPDATE`);
@@ -211,13 +218,6 @@ export function createPaymentRouter({
   const multipartReceipt = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: MAX_RECEIPT_BYTES, files: 1, fields: 0, parts: 1 },
-    fileFilter: (_request, file, callback) => {
-      if (!['application/pdf', 'image/jpeg', 'image/png'].includes(file.mimetype.toLowerCase())) {
-        callback(new HttpError(400, 'UNSUPPORTED_RECEIPT_TYPE', 'Only PDF, JPEG and PNG receipts are accepted.'));
-        return;
-      }
-      callback(null, true);
-    },
   }).single('receipt');
   const parseMultipartReceipt = (request: Request, response: Response, next: (error?: unknown) => void) => {
     multipartReceipt(request, response, error => {
@@ -856,7 +856,7 @@ export function createPaymentRouter({
       const file = request.file;
       if (!file) throw new HttpError(400, 'RECEIPT_FILE_REQUIRED', 'Choose one receipt file to upload.');
       const fileName = file.originalname.replace(/[\\/]/g, '_').slice(-255) || 'transfer-receipt';
-      const input = { payerUserId: request.auth!.userId, paymentId, fileName, mimeType: file.mimetype.toLowerCase(), sizeBytes: file.size };
+      const input = { payerUserId: request.auth!.userId, paymentId, fileName, mimeType: detectReceiptMimeType(file.buffer), sizeBytes: file.size };
       validateReceiptFile(input);
       validateReceiptContent(file.buffer, input.mimeType);
       const payment = await loadPayment(prisma, paymentId);

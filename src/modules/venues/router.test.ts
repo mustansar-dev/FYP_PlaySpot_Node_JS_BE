@@ -27,7 +27,7 @@ function venueRecord() {
 
 function setup(options: {
   role?: 'PLAYER' | 'VENDOR'; owner?: boolean; eligibleBooking?: boolean; storage?: VenueStorage;
-  verificationStatus?: 'PENDING' | 'APPROVED'; allowPendingVendorPublish?: boolean;
+  verificationStatus?: 'PENDING' | 'APPROVED';
 } = {}) {
   const role = options.role ?? 'VENDOR';
   const userId = role === 'PLAYER' ? playerId : ownerId;
@@ -72,7 +72,6 @@ function setup(options: {
   app.use(express.json());
   app.use('/api/v1', createVenueRouter({
     prisma, accessSecret: secret, storage,
-    ...(options.allowPendingVendorPublish !== undefined ? { allowPendingVendorPublish: options.allowPendingVendorPublish } : {}),
   }));
   app.use(errorHandler);
   const token = createAccessToken(userId, role, secret);
@@ -80,8 +79,8 @@ function setup(options: {
 }
 
 describe('venue catalog routes', () => {
-  it('allows a pending vendor to publish their venue only when the development policy enables it', async () => {
-    const { app, token, prisma } = setup({ verificationStatus: 'PENDING', allowPendingVendorPublish: true });
+  it('allows a pending vendor to publish their venue', async () => {
+    const { app, token, prisma } = setup({ verificationStatus: 'PENDING' });
     const response = await request(app).patch(`/api/v1/venues/${venueId}`).set('Authorization', `Bearer ${token}`).send({ published: true });
 
     expect(response.status).toBe(200);
@@ -91,14 +90,6 @@ describe('venue catalog routes', () => {
     }));
   });
 
-  it('keeps venue publishing approval-gated when development publishing is disabled', async () => {
-    const { app, token, prisma } = setup({ verificationStatus: 'PENDING', allowPendingVendorPublish: false });
-    const response = await request(app).patch(`/api/v1/venues/${venueId}`).set('Authorization', `Bearer ${token}`).send({ published: true });
-
-    expect(response.status).toBe(403);
-    expect(response.body.error.code).toBe('VENDOR_NOT_APPROVED');
-    expect(mockMethod(prisma, 'venue', 'update')).not.toHaveBeenCalled();
-  });
 
   it('returns active sports with stable IDs for mobile room and tournament forms', async () => {
     const { app, prisma } = setup();

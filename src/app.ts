@@ -20,6 +20,7 @@ import { createCommunityRouter } from './modules/community/router.js';
 import { createAnalyticsRouter } from './modules/analytics/router.js';
 import { createNotificationsRouter } from './modules/notifications/router.js';
 import { createMapsRouter } from './modules/maps/router.js';
+import type { ObjectStorage } from './integrations/storage/supabaseObjectStorage.js';
 
 export interface AppOptions {
   apiPrefix: string;
@@ -30,14 +31,14 @@ export interface AppOptions {
     mailer?: Mailer | null;
     refreshCookie?: { secure: boolean; sameSite: 'lax' | 'strict' | 'none' };
   };
-  venues?: { prisma: PrismaClient; accessSecret: string; storage?: VenueStorage; allowPendingVendorPublish?: boolean; realtime?: RealtimeHub };
+  venues?: { prisma: PrismaClient; accessSecret: string; storage?: VenueStorage; realtime?: RealtimeHub };
   bookings?: {
     prisma: PrismaClient; accessSecret: string;
     realtime?: RealtimeHub;
     onlineProvider: { provider: 'SAFEPAY' | 'DEVELOPMENT_MOCK'; environment: 'SANDBOX' | 'DEVELOPMENT' };
   };
   payments?: { prisma: PrismaClient; accessSecret: string; gateway: PaymentGateway; storage?: PaymentReceiptStorage; nodeEnv: 'development' | 'test' | 'production'; realtime?: RealtimeHub };
-  community?: { prisma: PrismaClient; accessSecret: string; realtime: RealtimeHub };
+  community?: { prisma: PrismaClient; accessSecret: string; realtime: RealtimeHub; attachmentStorage?: ObjectStorage };
   analytics?: { prisma: PrismaClient; accessSecret: string };
   notifications?: { prisma: PrismaClient; accessSecret: string; realtime?: RealtimeHub };
   maps?: { geoapifyApiKey?: string };

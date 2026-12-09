@@ -8,6 +8,7 @@ import { LocalPaymentReceiptStorage, SupabasePaymentReceiptStorage } from './mod
 import { RealtimeHub } from './realtime/hub.js';
 import { attachSocketServer } from './realtime/socket.js';
 import { createMailer, describeMailError } from './integrations/email/mailer.js';
+import { SupabaseObjectStorage } from './integrations/storage/supabaseObjectStorage.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -25,13 +26,21 @@ async function main(): Promise<void> {
     },
   });
   const realtime = new RealtimeHub();
+  const supabaseConfigured = Boolean(config.SUPABASE_URL && config.SUPABASE_SERVICE_ROLE_KEY);
+  const profilePhotoStorage = supabaseConfigured
+    ? new SupabaseObjectStorage(config.SUPABASE_URL!, config.SUPABASE_SERVICE_ROLE_KEY!, config.SUPABASE_PROFILE_PHOTOS_BUCKET)
+    : undefined;
+  const chatAttachmentStorage = supabaseConfigured
+    ? new SupabaseObjectStorage(config.SUPABASE_URL!, config.SUPABASE_SERVICE_ROLE_KEY!, config.SUPABASE_CHAT_ATTACHMENTS_BUCKET)
+    : undefined;
   const mailer = createMailer({
     nodeEnv: config.NODE_ENV, host: config.SMTP_HOST, port: config.SMTP_PORT,
     secure: config.SMTP_SECURE ? config.SMTP_SECURE === 'true' : undefined,
     user: config.SMTP_USER, pass: config.SMTP_PASS, from: config.MAIL_FROM,
+    resendApiKey: config.RESEND_API_KEY,
   });
   if (!mailer) console.warn('Email is not configured (SMTP_HOST, SMTP_USER, SMTP_PASS): password reset is unavailable until it is.');
-  else if (mailer.mode === 'log') console.info(mailer.notice);
+  else if (mailer.mode === 'log' || mailer.mode === 'resend') console.info(mailer.notice);
   else {
     mailer.verify?.()
       .then(() => console.info(`${mailer.notice} Sign-in OK, password reset emails will be delivered.`))
@@ -46,6 +55,7 @@ async function main(): Promise<void> {
       accessSecret: config.JWT_ACCESS_SECRET!,
       refreshSecret: config.JWT_REFRESH_SECRET!,
       mailer,
+      ...(profilePhotoStorage ? { avatarStorage: profilePhotoStorage } : {}),
       refreshCookie: {
         sameSite: config.REFRESH_COOKIE_SAMESITE,
         secure: config.REFRESH_COOKIE_SECURE ? config.REFRESH_COOKIE_SECURE === 'true' : config.NODE_ENV === 'production',
@@ -54,7 +64,6 @@ async function main(): Promise<void> {
     venues: {
       prisma,
       accessSecret: config.JWT_ACCESS_SECRET!,
-      allowPendingVendorPublish: config.NODE_ENV === 'development',
       realtime,
       ...(config.SUPABASE_URL && config.SUPABASE_SERVICE_ROLE_KEY ? {
         storage: new SupabaseVenueStorage(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY, config.SUPABASE_STORAGE_BUCKET),
@@ -80,7 +89,10 @@ async function main(): Promise<void> {
         storage: new LocalPaymentReceiptStorage(config.PAYMENT_RECEIPTS_LOCAL_DIR),
       } : {}),
     },
-    community: { prisma, accessSecret: config.JWT_ACCESS_SECRET!, realtime },
+    community: {
+      prisma, accessSecret: config.JWT_ACCESS_SECRET!, realtime,
+      ...(chatAttachmentStorage ? { attachmentStorage: chatAttachmentStorage } : {}),
+    },
     analytics: { prisma, accessSecret: config.JWT_ACCESS_SECRET! },
     notifications: { prisma, accessSecret: config.JWT_ACCESS_SECRET!, realtime },
     maps: config.GEOAPIFY_API_KEY ? { geoapifyApiKey: config.GEOAPIFY_API_KEY } : {},

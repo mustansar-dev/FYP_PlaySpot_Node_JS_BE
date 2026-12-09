@@ -69,6 +69,22 @@ describe('persisted chat notifications', () => {
     expect(messageEvents).toHaveLength(1);
   });
 
+  it('stores externally hosted attachment metadata without retaining duplicate database bytes', async () => {
+    const { prisma } = setup();
+    const data = Buffer.from('validated image bytes');
+    const storagePath = `${conversationId}/77777777-7777-4777-8777-777777777777`;
+
+    await sendMessage(prisma as unknown as PrismaClient, new RealtimeHub(), conversationId, senderId, '', [
+      { kind: 'IMAGE', mimeType: 'image/png', fileName: 'match.png', data, storagePath },
+    ]);
+
+    expect(prisma.message.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        attachments: { create: [expect.objectContaining({ sizeBytes: data.length, data: null, storagePath })] },
+      }),
+    }));
+  });
+
   it('does not persist or broadcast messages from non-members', async () => {
     const { prisma, realtime } = setup({ senderIsMember: false });
     const messageEvents = vi.fn();

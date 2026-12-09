@@ -4,7 +4,7 @@ export interface MailMessage { to: string; subject: string; text: string; html?:
 
 export interface Mailer {
   /** `smtp` sends real email; `log` prints the message to the server console (development and test only). */
-  readonly mode: 'smtp' | 'log';
+  readonly mode: 'smtp' | 'log' | 'resend';
   /** Human-readable line describing how email is set up, for the startup log. */
   readonly notice?: string;
   /** SMTP host, used to explain delivery failures. */
@@ -22,6 +22,7 @@ export interface MailerConfig {
   user?: string | undefined;
   pass?: string | undefined;
   from?: string | undefined;
+  resendApiKey?: string | undefined;
 }
 
 export const isGmailHost = (host: string | undefined): boolean => /(^|\.)(gmail|googlemail)\.com$/i.test(String(host || '').trim());
@@ -53,6 +54,44 @@ function logMailer(nodeEnv: MailerConfig['nodeEnv'], reason: string, log: (line:
 }
 
 export function createMailer(config: MailerConfig, log: (line: string) => void = line => console.info(line)): Mailer | null {
+  const resendApiKey = config.resendApiKey?.trim();
+  const resendFrom = config.from?.trim();
+  if (resendApiKey) {
+    if (!resendFrom) {
+      const reason = 'MAIL_FROM must be a verified sender address for the email API.';
+      return config.nodeEnv === 'production' ? null : logMailer(config.nodeEnv, reason, log);
+    }
+    return {
+      mode: 'resend',
+      notice: 'Email: sending through the Resend HTTPS API.',
+      async send(message) {
+        const response = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + resendApiKey,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: resendFrom,
+            to: message.to,
+            subject: message.subject,
+            text: message.text,
+            ...(message.html ? { html: message.html } : {}),
+          }),
+          signal: AbortSignal.timeout(15000),
+        }).catch(() => {
+          throw Object.assign(new Error('Could not reach the email API. Try again later.'), { code: 'ERESEND' });
+        });
+        if (!response.ok) {
+          const detail = await response.text().catch(() => '');
+          throw Object.assign(
+            new Error('Email API rejected the message (' + response.status + ')' + (detail ? ': ' + detail.slice(0, 300) : '')),
+            { code: 'ERESEND' },
+          );
+        }
+      },
+    };
+  }
   const host = config.host?.trim();
   if (!host) {
     return config.nodeEnv === 'production' ? null : logMailer(config.nodeEnv, 'SMTP_HOST is not set.', log);

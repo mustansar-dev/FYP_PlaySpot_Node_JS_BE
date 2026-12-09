@@ -27,6 +27,25 @@ describe('createMailer', () => {
     expect(mailer?.notice).toContain('smtp.gmail.com:465 as owner@gmail.com');
   });
 
+  it('sends production email through the Resend HTTPS API', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const mailer = createMailer({
+        nodeEnv: 'production', resendApiKey: 're_test_secret', from: 'PlaySpot <no-reply@example.com>',
+      });
+      expect(mailer?.mode).toBe('resend');
+      await mailer?.send({ to: 'player@example.com', subject: 'Reset code', text: '123456' });
+      expect(fetchMock).toHaveBeenCalledWith('https://api.resend.com/emails', expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({ Authorization: 'Bearer re_test_secret' }),
+        body: JSON.stringify({ from: 'PlaySpot <no-reply@example.com>', to: 'player@example.com', subject: 'Reset code', text: '123456' }),
+      }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('allows an SMTP relay without a login, such as a local test inbox', () => {
     expect(createMailer({ nodeEnv: 'development', host: 'localhost', port: 1025 })?.mode).toBe('smtp');
   });

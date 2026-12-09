@@ -2,7 +2,7 @@ import type { PrismaClient } from '../../generated/prisma/client.js';
 import { HttpError } from '../../common/httpError.js';
 import type { ChatMessageDto, RealtimeHub } from '../../realtime/hub.js';
 
-export interface NewAttachment { kind: 'IMAGE' | 'FILE'; mimeType: string; fileName: string; data: Buffer }
+export interface NewAttachment { kind: 'IMAGE' | 'FILE'; mimeType: string; fileName: string; data: Buffer; storagePath?: string }
 
 export const messageAttachmentSelect = { id: true, kind: true, mimeType: true, fileName: true, sizeBytes: true } as const;
 
@@ -46,7 +46,8 @@ export async function sendMessage(
       data: {
         conversationId, senderUserId, body: text,
         ...(attachments.length ? { attachments: { create: attachments.map(item => ({
-          kind: item.kind, mimeType: item.mimeType, fileName: item.fileName, sizeBytes: item.data.length, data: new Uint8Array(item.data),
+          kind: item.kind, mimeType: item.mimeType, fileName: item.fileName, sizeBytes: item.data.length,
+          data: item.storagePath ? null : new Uint8Array(item.data), storagePath: item.storagePath ?? null,
         })) } } : {}),
       },
       include: { sender: { select: { id: true, name: true } }, attachments: { select: messageAttachmentSelect } },

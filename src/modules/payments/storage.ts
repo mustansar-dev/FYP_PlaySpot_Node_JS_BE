@@ -50,6 +50,13 @@ export function validateReceiptFile(input: Pick<ReceiptUploadRequest, 'fileName'
   return extension;
 }
 
+export function detectReceiptMimeType(buffer: Buffer): string {
+  if (buffer.subarray(0, 5).toString('ascii') === '%PDF-') return 'application/pdf';
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+  if (buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
+  throw new HttpError(400, 'UNSUPPORTED_RECEIPT_TYPE', 'Only genuine PDF, JPEG and PNG files are accepted.');
+}
+
 export function validateReceiptContent(buffer: Buffer, mimeType: string): void {
   const isPdf = mimeType === 'application/pdf' && buffer.subarray(0, 5).toString('ascii') === '%PDF-';
   const isJpeg = mimeType === 'image/jpeg' && buffer.length >= 3
@@ -204,6 +211,14 @@ export class SupabasePaymentReceiptStorage implements PaymentReceiptStorage {
     const endpoint = `${this.baseUrl}/object/${encodeURIComponent(this.bucket)}/${this.encodePath(storagePath)}`;
     const response = await this.request(endpoint, { method: 'DELETE' });
     if (!response.ok && response.status !== 404) throw this.providerError();
+  }
+
+  async readObject(storagePath: string): Promise<Buffer> {
+    const endpoint = this.baseUrl + '/object/authenticated/' + encodeURIComponent(this.bucket) + '/' + this.encodePath(storagePath);
+    const response = await this.request(endpoint, { method: 'GET' });
+    if (response.status === 404) throw new HttpError(404, 'RECEIPT_NOT_FOUND', 'The payment receipt file was not found.');
+    if (!response.ok) throw this.providerError();
+    return Buffer.from(await response.arrayBuffer());
   }
 
   private encodePath(storagePath: string): string {
