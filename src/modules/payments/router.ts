@@ -8,7 +8,7 @@ import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { expirePendingHolds } from '../bookings/service.js';
 import { PaymentGateway } from '../../integrations/payments/provider.js';
 import {
-  completeRefundInTransaction, notificationEvent, paymentDetailsInclude, paymentDto, reconcileBookingPaymentState,
+  completeRefundInTransaction, createPaymentUpdateNotification, notificationEvent, paymentDetailsInclude, paymentDto, reconcileBookingPaymentState,
   relatedBooking, transitionPaymentInTransaction, relatedTournament, type PaymentDetails,
 } from './service.js';
 import type { RealtimeHub } from '../../realtime/hub.js';
@@ -62,6 +62,7 @@ function prismaCode(error: unknown): string | undefined {
 function mapPaymentError(error: unknown): unknown {
   const code = prismaCode(error);
   if (code === 'P2002') return new HttpError(409, 'PAYMENT_ATTEMPT_EXISTS', 'An active payment attempt already exists for this contribution.');
+  if (code === 'P2025') return new HttpError(409, 'PAYMENT_STATE_CONFLICT', 'The payment changed before this action completed. Refresh the page and try again.');
   if (error instanceof Error && error.message === 'PAYMENT_CONTRIBUTION_OVERPAYMENT') {
     return new HttpError(409, 'CONTRIBUTION_ALREADY_SETTLED', 'This contribution has already been paid.');
   }
@@ -189,7 +190,14 @@ async function recordReceipt(prisma: PrismaClient, storage: PaymentReceiptStorag
     }
     const fresh = await tx.payment.findUnique({ where: { id: input.paymentId }, include: paymentDetailsInclude });
     if (!fresh) throw new HttpError(404, 'PAYMENT_NOT_FOUND', 'The payment was not found.');
-    return { payment: fresh, receiptId: receipt.id };
+    const bookingSubject = relatedBooking(fresh);
+    const tournamentSubject = relatedTournament(fresh);
+    const subject = tournamentSubject?.title ?? (bookingSubject ? `${bookingSubject.venue.name} - ${bookingSubject.court.name}` : 'your payment');
+    const notification = await createPaymentUpdateNotification(tx, fresh, {
+      kind: 'TRANSFER_RECEIPT_SUBMITTED', title: 'Transfer receipt submitted',
+      body: `Your receipt for ${subject} was submitted and is waiting for vendor review.`,
+    });
+    return { payment: fresh, receiptId: receipt.id, notification };
   });
 }
 
@@ -467,6 +475,7 @@ export function createPaymentRouter({
       const result = await transitionPayment(prisma, {
         paymentId: payment.id, status, actorUserId: request.auth!.userId, reason: `DEVELOPMENT_SIMULATION_${status}`,
       });
+      if (result.notification) realtime?.publishNotification(notificationEvent(result.notification));
       response.status(200).json(apiSuccess({ payment: paymentDto(result.payment), simulation: true, environment: 'development' }));
     } catch (error) { next(mapPaymentError(error)); }
   });
@@ -502,7 +511,7 @@ export function createPaymentRouter({
       const transition = state === 'PAID' || state === 'SUCCEEDED' ? 'SUCCEEDED'
         : state === 'FAILED' ? 'FAILED' : state === 'CANCELLED' ? 'CANCELLED' : state === 'EXPIRED' ? 'EXPIRED' : undefined;
 
-      await prisma.$transaction(async tx => {
+      const playerUpdate = await prisma.$transaction(async tx => {
         await tx.webhookEvent.create({ data: {
           provider: 'SAFEPAY', providerEventId: eventId.slice(0, 255), paymentId: payment?.id ?? null,
           signatureVerified: true, eventType,
@@ -513,12 +522,15 @@ export function createPaymentRouter({
           processedAt: new Date(),
         } });
         if (payment && validAmount && transition) {
-          await transitionPaymentInTransaction(tx, {
+          const result = await transitionPaymentInTransaction(tx, {
             paymentId: payment.id, newStatus: transition, actorUserId: null,
             reason: `SAFEPAY_WEBHOOK_${state}`,
           });
+          return result.notification;
         }
+        return null;
       });
+      if (playerUpdate) realtime?.publishNotification(notificationEvent(playerUpdate));
       response.status(200).json(apiSuccess({ received: true, processed: Boolean(payment && validAmount && transition) }));
     } catch (error) {
       if (prismaCode(error) === 'P2002') {
@@ -763,6 +775,7 @@ export function createPaymentRouter({
         paymentId: payment.id, newStatus: 'SUCCEEDED', actorUserId: request.auth!.userId,
         reason: parsed.data.note || 'VENDOR_CONFIRMED_CASH_COLLECTION',
       }));
+      if (result.notification) realtime?.publishNotification(notificationEvent(result.notification));
       response.status(200).json(apiSuccess({ payment: paymentDto(result.payment), collected: result.changed }));
     } catch (error) { next(mapPaymentError(error)); }
   });
@@ -787,8 +800,12 @@ export function createPaymentRouter({
           paymentId, newStatus: 'SUCCEEDED', actorUserId: request.auth!.userId, reason: 'VENDOR_APPROVED_BANK_TRANSFER',
         });
       });
+      if (result.notification) realtime?.publishNotification(notificationEvent(result.notification));
       response.status(200).json(apiSuccess({ payment: paymentDto(result.payment), approved: result.changed }));
-    } catch (error) { next(mapPaymentError(error)); }
+    } catch (error) {
+      console.error(`[payments:approve-transfer] ${prismaCode(error) ?? 'ERROR'}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      next(mapPaymentError(error));
+    }
   });
 
   router.post('/vendors/me/payments/:paymentId/reject-transfer', authenticate, vendorOnly, async (request, response, next) => {
@@ -811,11 +828,15 @@ export function createPaymentRouter({
         } });
         return transitionPaymentInTransaction(tx, {
           paymentId, newStatus: 'REJECTED', actorUserId: request.auth!.userId,
-          reason: `VENDOR_REJECTED_BANK_TRANSFER: ${parsed.data.reason}`,
+          reason: `VENDOR_REJECTED_BANK_TRANSFER: ${parsed.data.reason}`.slice(0, 500),
         });
       });
+      if (result.notification) realtime?.publishNotification(notificationEvent(result.notification));
       response.status(200).json(apiSuccess({ payment: paymentDto(result.payment), rejected: result.changed }));
-    } catch (error) { next(mapPaymentError(error)); }
+    } catch (error) {
+      console.error(`[payments:reject-transfer] ${prismaCode(error) ?? 'ERROR'}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      next(mapPaymentError(error));
+    }
   });
 
   router.post('/payments/:paymentId/receipt/signed-upload', authenticate, playerOnly, async (request, response, next) => {
@@ -850,6 +871,7 @@ export function createPaymentRouter({
       const result = await recordReceipt(prisma, storage, {
         ...parsed.data, paymentId, userId: request.auth!.userId,
       });
+      if (result.notification) realtime?.publishNotification(notificationEvent(result.notification));
       response.status(201).json(apiSuccess({ payment: paymentDto(result.payment), receiptId: result.receiptId, reviewStatus: 'SUBMITTED' }));
     } catch (error) { next(mapPaymentError(error)); }
   });
@@ -881,6 +903,7 @@ export function createPaymentRouter({
         paymentId, userId: request.auth!.userId, fileName, mimeType: input.mimeType,
         sizeBytes: input.sizeBytes, storagePath,
       });
+      if (result.notification) realtime?.publishNotification(notificationEvent(result.notification));
       response.status(201).json(apiSuccess({ payment: paymentDto(result.payment), receiptId: result.receiptId, reviewStatus: 'SUBMITTED' }));
     } catch (error) {
       if (storagePath) await storage.deleteObject(storagePath).catch(() => {});

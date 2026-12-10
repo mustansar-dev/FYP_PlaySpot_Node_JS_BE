@@ -68,7 +68,10 @@ function setup(options: {
     $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => callback(prisma)),
     $queryRaw: vi.fn(async () => []),
     paymentStatusAudit: { create: vi.fn(async () => ({})), createMany: vi.fn(async () => ({ count: 0 })) },
-    paymentReceipt: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'receipt-id', ...data })) },
+    paymentReceipt: {
+      create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'receipt-id', ...data })),
+      update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'receipt-id', ...data })),
+    },
     paymentContribution: { update: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() },
     tournamentParticipant: {
       findUnique: vi.fn(async () => options.tournamentParticipant ?? null),
@@ -236,6 +239,39 @@ describe('payment route safety', () => {
     expect(response.status).toBe(401);
     expect(response.body.error.code).toBe('INVALID_WEBHOOK_SIGNATURE');
     expect((prisma.webhookEvent as unknown as { create: ReturnType<typeof vi.fn> }).create).not.toHaveBeenCalled();
+  });
+
+  it('lets the venue vendor approve a submitted bank transfer receipt', async () => {
+    const payment = paymentRecord({ ownerId: vendorId, method: 'BANK_TRANSFER', status: 'PROOF_SUBMITTED', provider: 'MANUAL' });
+    payment.receipts = [{ id: 'receipt-id', storagePath: `${playerId}/${paymentId}/receipt.pdf`, fileName: 'receipt.pdf', mimeType: 'application/pdf', sizeBytes: 100, status: 'SUBMITTED', submittedAt: new Date(), reviewedAt: null, rejectionReason: null }];
+    const { app, token, prisma } = setup({ role: 'VENDOR', payment });
+    const response = await request(app).post(`/api/v1/vendors/me/payments/${paymentId}/approve-transfer`)
+      .set('Authorization', `Bearer ${token}`).send({});
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.approved).toBe(true);
+    expect(prisma.paymentReceipt.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'receipt-id' }, data: expect.objectContaining({ status: 'APPROVED', reviewedByUserId: vendorId }),
+    }));
+    expect(prisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'SUCCEEDED' }) }));
+  });
+
+  it('lets the venue vendor reject a submitted receipt and bounds the audit reason', async () => {
+    const payment = paymentRecord({ ownerId: vendorId, method: 'BANK_TRANSFER', status: 'PROOF_SUBMITTED', provider: 'MANUAL' });
+    payment.receipts = [{ id: 'receipt-id', storagePath: `${playerId}/${paymentId}/receipt.pdf`, fileName: 'receipt.pdf', mimeType: 'application/pdf', sizeBytes: 100, status: 'SUBMITTED', submittedAt: new Date(), reviewedAt: null, rejectionReason: null }];
+    const { app, token, prisma } = setup({ role: 'VENDOR', payment });
+    const reason = 'R'.repeat(500);
+    const response = await request(app).post(`/api/v1/vendors/me/payments/${paymentId}/reject-transfer`)
+      .set('Authorization', `Bearer ${token}`).send({ reason });
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.rejected).toBe(true);
+    expect(prisma.paymentReceipt.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'receipt-id' }, data: expect.objectContaining({ status: 'REJECTED', rejectionReason: reason }),
+    }));
+    const audit = vi.mocked(prisma.paymentStatusAudit.create).mock.calls[0]?.[0] as { data?: { reason?: string } } | undefined;
+    expect(audit?.data?.reason).toHaveLength(500);
+    expect(prisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'REJECTED' }) }));
   });
 
   it('does not let a different vendor mark another venue cash payment collected', async () => {

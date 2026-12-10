@@ -100,10 +100,10 @@ export function createMapsRouter({ geoapifyApiKey }: MapsRouterOptions): Router 
     const url = new URL(`https://maps.geoapify.com/v1/tile/osm-carto/${z}/${x}/${y}.png`);
     url.searchParams.set('apiKey', geoapifyApiKey.trim());
     try {
-      const upstream = await fetch(url, {
-        signal: AbortSignal.timeout(10_000),
-        headers: request.header('if-none-match') ? { 'If-None-Match': request.header('if-none-match')! } : {},
-      });
+      // Let Express handle the browser's conditional request against its cached tile.
+      // Forwarding If-None-Match upstream can produce a valid Geoapify 304 without a body,
+      // which this proxy previously misreported as a failed tile.
+      const upstream = await fetch(url, { signal: AbortSignal.timeout(10_000) });
       if (!upstream.ok || !upstream.headers.get('content-type')?.includes('image/png')) {
         response.status(502).type('text/plain').send('Map tiles are temporarily unavailable.');
         return;

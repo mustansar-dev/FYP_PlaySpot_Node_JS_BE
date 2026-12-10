@@ -160,12 +160,12 @@ export async function transitionPaymentInTransaction(tx: Prisma.TransactionClien
   actorUserId: string | null;
   reason: string;
   now?: Date;
-}): Promise<{ payment: PaymentDetails; changed: boolean }> {
+}): Promise<{ payment: PaymentDetails; changed: boolean; notification: CreatedNotification | null }> {
   await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "payments" WHERE "id" = ${input.paymentId}::uuid FOR UPDATE`);
   const current = await tx.payment.findUnique({ where: { id: input.paymentId }, include: paymentDetailsInclude });
   if (!current) throw new Error('PAYMENT_NOT_FOUND');
   if (current.status === input.newStatus || ['SUCCEEDED', 'REFUNDED', 'REFUND_PENDING'].includes(current.status)) {
-    return { payment: current, changed: false };
+    return { payment: current, changed: false, notification: null };
   }
 
   const successTransition = input.newStatus === 'SUCCEEDED';
@@ -210,7 +210,25 @@ export async function transitionPaymentInTransaction(tx: Prisma.TransactionClien
   if (bookingId) await reconcileBookingPaymentState(tx, bookingId);
   const fresh = await tx.payment.findUnique({ where: { id: payment.id }, include: paymentDetailsInclude });
   if (!fresh) throw new Error('PAYMENT_NOT_FOUND');
-  return { payment: fresh, changed: true };
+  const updatedBooking = relatedBooking(fresh);
+  const tournament = relatedTournament(fresh);
+  const subject = tournament?.title ?? (updatedBooking ? `${updatedBooking.venue.name} - ${updatedBooking.court.name}` : 'your payment');
+  const rejectionReason = input.reason.replace(/^VENDOR_REJECTED_BANK_TRANSFER:\s*/, '').slice(0, 420);
+  const update = input.newStatus === 'SUCCEEDED'
+    ? current.method === 'BANK_TRANSFER'
+      ? { kind: 'TRANSFER_APPROVED', title: 'Bank transfer approved', body: `Your bank transfer for ${subject} was approved.` }
+      : current.method === 'PAY_AT_VENUE'
+        ? { kind: 'VENUE_PAYMENT_CONFIRMED', title: 'Payment confirmed at venue', body: `The venue confirmed your payment for ${subject}.` }
+        : { kind: 'PAYMENT_CONFIRMED', title: 'Payment confirmed', body: `Your payment for ${subject} was confirmed.` }
+    : input.newStatus === 'REJECTED'
+      ? { kind: 'TRANSFER_REJECTED', title: 'Bank transfer receipt rejected', body: `Your receipt for ${subject} was rejected. Reason: ${rejectionReason}` }
+      : input.newStatus === 'FAILED'
+        ? { kind: 'PAYMENT_FAILED', title: 'Payment failed', body: `Your payment for ${subject} could not be completed. You can review the payment and try again.` }
+        : input.newStatus === 'CANCELLED'
+          ? { kind: 'PAYMENT_CANCELLED', title: 'Payment cancelled', body: `The payment for ${subject} was cancelled.` }
+          : { kind: 'PAYMENT_EXPIRED', title: 'Payment expired', body: `The payment for ${subject} expired before it was completed.` };
+  const notification = await createPaymentUpdateNotification(tx, fresh, update);
+  return { payment: fresh, changed: true, notification };
 }
 
 export const REFUND_METHODS = ['ORIGINAL_METHOD', 'BANK_TRANSFER', 'CASH', 'JAZZCASH', 'EASYPAISA', 'OTHER'] as const;
@@ -223,6 +241,22 @@ const REFUND_METHOD_LABELS: Record<RefundMethod, string> = {
 
 export interface CreatedNotification {
   id: string; userId: string; type: string; title: string; body: string; payload: unknown; readAt: Date | null; createdAt: Date;
+}
+
+export async function createPaymentUpdateNotification(tx: Prisma.TransactionClient, payment: PaymentDetails, input: {
+  kind: string; title: string; body: string;
+}): Promise<CreatedNotification | null> {
+  if (!payment.userId || !tx.notification?.create) return null;
+  const booking = relatedBooking(payment);
+  const tournament = relatedTournament(payment);
+  return tx.notification.create({ data: {
+    userId: payment.userId, type: 'PAYMENT', title: input.title, body: input.body.slice(0, 1000),
+    payload: {
+      kind: input.kind, paymentId: payment.id,
+      ...(booking ? { bookingId: booking.id } : {}),
+      ...(tournament ? { tournamentId: tournament.id } : {}),
+    },
+  } });
 }
 
 /**

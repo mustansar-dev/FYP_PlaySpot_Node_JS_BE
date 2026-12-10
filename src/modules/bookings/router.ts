@@ -10,7 +10,7 @@ import {
 import { bookingDetailsInclude, bookingDto, expirePendingHolds, paisaToPKR, type BookingDetails } from './service.js';
 import { buildSlots, localDateTimeToUtc, localDayBounds, timeToMinutes, utcInstantToLocal, weekdayForDate } from './schedule.js';
 import type { RealtimeHub } from '../../realtime/hub.js';
-import { notificationEvent, settleSimulatedRefunds } from '../payments/service.js';
+import { notificationEvent, settleSimulatedRefunds, type CreatedNotification } from '../payments/service.js';
 
 export interface BookingRouterOptions {
   prisma: PrismaClient;
@@ -361,25 +361,32 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
           }
         }
         const vendorUserId = court.venue.vendorProfile.ownerUserId;
-        const notification = vendorUserId !== userId && tx.notification?.create
-          ? await tx.notification.create({ data: {
-            userId: vendorUserId,
-            type: 'BOOKING',
-            title: 'New court booking',
-            body: `${created.customer?.name || 'A player'} booked ${court.name} · ${input.date} at ${input.startTime}.`,
-            payload: { bookingId: created.id, venueId: court.venueId, courtId: court.id, playerUserId: userId },
-          } })
-          : null;
-        return { booking: created, payment, notification };
+        const notifications: CreatedNotification[] = [];
+        if (vendorUserId !== userId && tx.notification?.create) notifications.push(await tx.notification.create({ data: {
+          userId: vendorUserId,
+          type: 'BOOKING',
+          title: 'New court booking',
+          body: `${created.customer?.name || 'A player'} booked ${court.name} Â· ${input.date} at ${input.startTime}.`,
+          payload: { bookingId: created.id, venueId: court.venueId, courtId: court.id, playerUserId: userId },
+        } }));
+        if (tx.notification?.create) {
+          const playerUserIds = new Set(created.participants.map(participant => participant.userId));
+          if (!playerUserIds.size) playerUserIds.add(userId);
+          const confirmed = created.status === 'CONFIRMED';
+          const paymentNote = input.paymentMode === 'PAY_AT_VENUE' && totalPaisa > 0
+            ? ' Payment is due at the venue.' : totalPaisa === 0 ? ' No payment is due.' : '';
+          for (const playerUserId of playerUserIds) notifications.push(await tx.notification.create({ data: {
+            userId: playerUserId, type: 'BOOKING',
+            title: confirmed ? 'Booking confirmed' : 'Booking started',
+            body: confirmed
+              ? `Your booking for ${court.name} on ${input.date} at ${input.startTime} is confirmed.${paymentNote}`
+              : `Your booking for ${court.name} on ${input.date} at ${input.startTime} is waiting for payment. Finish payment before the slot hold expires.`,
+            payload: { kind: 'BOOKING_CREATED', bookingId: created.id, venueId: court.venueId, courtId: court.id },
+          } }));
+        }
+        return { booking: created, payment, notifications };
       });
-      if (realtime && result.notification?.id && result.notification.createdAt) realtime.publishNotification({
-        userId: result.notification.userId,
-        notification: {
-          id: result.notification.id, userId: result.notification.userId, type: result.notification.type,
-          title: result.notification.title, body: result.notification.body, payload: result.notification.payload,
-          readAt: result.notification.readAt?.toISOString() ?? null, createdAt: result.notification.createdAt.toISOString(),
-        },
-      });
+      result.notifications.forEach(notification => realtime?.publishNotification(notificationEvent(notification)));
       response.status(201).json(apiSuccess({
         booking: bookingDto(result.booking),
         payment: result.payment ? paymentView(result.payment) : null,
@@ -697,9 +704,23 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
         const fresh = refundNotifications.length
           ? await tx.booking.findUnique({ where: { id: bookingId }, include: bookingDetailsInclude }) ?? updated
           : updated;
-        return { booking: fresh, refundNotifications };
+        const notifications: CreatedNotification[] = [];
+        if (tx.notification?.create) {
+          const playerUserIds = new Set([
+            booking.customerUserId,
+            ...booking.participants.map(participant => participant.userId),
+          ].filter((id): id is string => Boolean(id)));
+          const reasonNote = parsed.data.reason ? ` Reason: ${parsed.data.reason}` : '';
+          for (const playerUserId of playerUserIds) notifications.push(await tx.notification.create({ data: {
+            userId: playerUserId, type: 'BOOKING', title: 'Booking cancelled',
+            body: `Your booking was cancelled.${reasonNote}`,
+            payload: { kind: 'BOOKING_CANCELLED', bookingId, venueId: booking.venueId },
+          } }));
+        }
+        return { booking: fresh, refundNotifications, notifications };
       });
       result.refundNotifications.forEach(notification => realtime?.publishNotification(notificationEvent(notification)));
+      result.notifications.forEach(notification => realtime?.publishNotification(notificationEvent(notification)));
       const refundStatus = result.booking.paymentStatus === 'REFUND_PENDING' ? 'REFUND_PENDING'
         : ['REFUNDED', 'CASH_REFUNDED'].includes(result.booking.paymentStatus) ? 'REFUNDED' : 'NOT_APPLICABLE';
       response.status(200).json(apiSuccess({ booking: bookingDto(result.booking), refundStatus }));
@@ -722,8 +743,24 @@ export function createBookingRouter({ prisma, accessSecret, onlineProvider, real
       if (booking.status !== 'CONFIRMED' || booking.endsAt > new Date()) {
         throw new HttpError(409, 'BOOKING_CANNOT_BE_COMPLETED', 'Only a confirmed booking whose court time has ended can be completed.');
       }
-      const completed = await prisma.booking.update({ where: { id: booking.id }, data: { status: 'COMPLETED', holdExpiresAt: null }, include: bookingDetailsInclude });
-      response.status(200).json(apiSuccess({ booking: bookingDto(completed) }));
+      const result = await prisma.$transaction(async tx => {
+        const completed = await tx.booking.update({ where: { id: booking.id }, data: { status: 'COMPLETED', holdExpiresAt: null }, include: bookingDetailsInclude });
+        const notifications: CreatedNotification[] = [];
+        if (tx.notification?.create) {
+          const playerUserIds = new Set([
+            booking.customerUserId,
+            ...booking.participants.map(participant => participant.userId),
+          ].filter((id): id is string => Boolean(id)));
+          for (const playerUserId of playerUserIds) notifications.push(await tx.notification.create({ data: {
+            userId: playerUserId, type: 'BOOKING', title: 'Booking completed',
+            body: `Your booking at ${booking.venue.name} for ${booking.court.name} is complete. You can now leave a review.`,
+            payload: { kind: 'BOOKING_COMPLETED', bookingId: booking.id, venueId: booking.venueId },
+          } }));
+        }
+        return { booking: completed, notifications };
+      });
+      result.notifications.forEach(notification => realtime?.publishNotification(notificationEvent(notification)));
+      response.status(200).json(apiSuccess({ booking: bookingDto(result.booking) }));
     } catch (error) { next(error); }
   });
 
