@@ -46,6 +46,7 @@ export const roomListQuerySchema = z.object({
 }).refine(value => !value.from || !value.to || value.from <= value.to, { path: ['to'], message: 'End must be on or after start.' });
 
 export const roomJoinSchema = z.object({ inviteCode: z.string().trim().min(20).max(100).optional() });
+export const roomInviteLookupSchema = z.object({ inviteCode: z.string().trim().min(20).max(100) });
 export const roomMemberParamSchema = z.object({ userId: uuid });
 // The body may be empty when the message carries attachments; the service rejects messages with neither.
 export const messageCreateSchema = z.object({ body: z.string().trim().max(4000).default('') });

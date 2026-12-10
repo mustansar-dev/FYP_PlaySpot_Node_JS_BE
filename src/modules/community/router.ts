@@ -45,6 +45,7 @@ import {
   roomCreateSchema,
   roomJoinSchema,
   roomListQuerySchema,
+  roomInviteLookupSchema,
   roomUpdateSchema,
   standingsSchema,
   tournamentCompleteSchema,
@@ -1622,6 +1623,31 @@ export function createCommunityRouter({
       }
     },
   );
+  router.post('/game-rooms/resolve-invite', authenticate, playerOnly, async (request, response, next) => {
+    const parsed = roomInviteLookupSchema.safeParse(request.body ?? {});
+    if (!parsed.success) { invalid(response, parsed.error.issues); return; }
+    try {
+      const room = await prisma.gameRoom.findFirst({
+        where: {
+          visibility: 'PRIVATE',
+          inviteCodeHash: hashInvite(parsed.data.inviteCode).toString('hex'),
+          status: 'OPEN',
+          startsAt: { gt: new Date() },
+        },
+        include: roomInclude,
+      });
+      if (!room || room.members.length >= room.capacity) {
+        throw new HttpError(404, 'PRIVATE_ROOM_NOT_FOUND', 'No open private room was found for that invite code.');
+      }
+      response.status(200).json(apiSuccess({ room: {
+        id: room.id, title: room.title, locationLabel: room.locationLabel,
+        startsAt: room.startsAt.toISOString(), endsAt: room.endsAt.toISOString(),
+        timeZone: room.timeZone, visibility: room.visibility, capacity: room.capacity,
+        memberCount: room.members.length, perPlayerSharePaisa: room.perPlayerSharePaisa,
+        status: room.status, sport: room.sport,
+      } }));
+    } catch (error) { next(error); }
+  });
 
   router.get(
     '/game-rooms/:roomId',
