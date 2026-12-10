@@ -145,15 +145,20 @@ async function recordReceipt(prisma: PrismaClient, storage: PaymentReceiptStorag
     throw new HttpError(400, 'RECEIPT_SIZE_MISMATCH', 'The uploaded receipt size does not match the confirmed file metadata.');
   }
   const actualSizeBytes = objectInfo.sizeBytes;
-  if (!objectInfo.mimeType || objectInfo.mimeType.toLowerCase() !== input.mimeType) {
-    throw new HttpError(400, 'RECEIPT_TYPE_MISMATCH', 'The uploaded receipt content type does not match the confirmed file type.');
-  }
   if (storage.readObject) {
     const contents = await storage.readObject(input.storagePath);
     if (contents.length !== objectInfo.sizeBytes) {
       throw new HttpError(400, 'RECEIPT_SIZE_MISMATCH', 'The uploaded receipt size does not match the stored file.');
     }
-    validateReceiptContent(contents, input.mimeType);
+    let storedMimeType: string;
+    try { storedMimeType = detectReceiptMimeType(contents); }
+    catch { throw new HttpError(400, 'RECEIPT_TYPE_MISMATCH', 'The uploaded receipt content does not match a supported PDF, JPEG or PNG file.'); }
+    if (storedMimeType !== input.mimeType) {
+      throw new HttpError(400, 'RECEIPT_TYPE_MISMATCH', 'The uploaded receipt content type does not match the confirmed file type.');
+    }
+    validateReceiptContent(contents, storedMimeType);
+  } else if (!objectInfo.mimeType || objectInfo.mimeType.toLowerCase() !== input.mimeType) {
+    throw new HttpError(400, 'RECEIPT_TYPE_MISMATCH', 'The uploaded receipt content type does not match the confirmed file type.');
   }
   const now = new Date();
   return prisma.$transaction(async tx => {
