@@ -293,6 +293,13 @@ export function createPaymentRouter({
       await expirePendingHolds(prisma);
       const result = await prisma.$transaction(async tx => {
         await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+          SELECT payment."id" FROM "payments" AS payment
+          INNER JOIN "payment_contributions" AS contribution ON contribution."id" = payment."contribution_id"
+          INNER JOIN "booking_participants" AS participant ON participant."id" = contribution."booking_participant_id"
+          WHERE participant."booking_id" = ${bookingId}::uuid AND participant."user_id" = ${request.auth!.userId}::uuid
+          FOR UPDATE OF payment
+        `);
+        await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
           SELECT pc."id" FROM "payment_contributions" pc
           INNER JOIN "booking_participants" bp ON bp."id" = pc."booking_participant_id"
           WHERE bp."booking_id" = ${bookingId}::uuid AND bp."user_id" = ${request.auth!.userId}::uuid
@@ -314,11 +321,26 @@ export function createPaymentRouter({
           where: { contributionId: participant.contribution.id, status: { in: [...ACTIVE_PAYMENT_STATUSES] } },
           orderBy: { createdAt: 'desc' }, include: paymentDetailsInclude,
         });
+        const gameRoom = await tx.gameRoom.findUnique({
+          where: { bookingId }, select: { id: true },
+        });
         if (existing) {
           if (existing.method !== parsed.data.method) {
-            throw new HttpError(409, 'PAYMENT_METHOD_LOCKED', 'An active payment attempt already exists for this contribution.');
+            const paymentLocked = ['PROCESSING', 'PROOF_SUBMITTED', 'SUCCEEDED', 'REFUND_PENDING', 'REFUNDED'].includes(existing.status)
+              || (existing.method === 'ONLINE' && existing.status === 'PENDING' && Boolean(existing.providerReference || existing.checkoutUrl))
+              || existing.receipts.some(receipt => ['SUBMITTED', 'APPROVED'].includes(receipt.status));
+            if (!gameRoom || participant.contribution.amountPaidPaisa > 0 || paymentLocked) {
+              throw new HttpError(409, 'PAYMENT_METHOD_LOCKED', 'This payment method can no longer be changed after payment has started.');
+            }
+            await tx.payment.update({ where: { id: existing.id }, data: { status: 'CANCELLED' } });
+            await tx.paymentStatusAudit.create({ data: {
+              paymentId: existing.id, actorUserId: request.auth!.userId,
+              previousStatus: existing.status, newStatus: 'CANCELLED', amountPaisa: existing.amountPaisa,
+              reason: 'GAME_ROOM_PAYMENT_METHOD_CHANGED',
+            } });
+          } else {
+            return { payment: existing, created: false };
           }
-          return { payment: existing, created: false };
         }
         const amountPaisa = participant.contribution.amountDuePaisa - participant.contribution.amountPaidPaisa;
         if (amountPaisa <= 0) throw new HttpError(409, 'CONTRIBUTION_ALREADY_SETTLED', 'This contribution has already been paid.');
@@ -340,8 +362,13 @@ export function createPaymentRouter({
             amountPaisa, reason: method === 'PAY_AT_VENUE' ? 'PAY_AT_VENUE_SELECTED' : 'BANK_TRANSFER_SELECTED',
           } });
         }
-        await tx.paymentContribution.update({ where: { id: participant.contribution.id }, data: { status: 'PENDING' } });
-        await tx.bookingParticipant.update({ where: { id: participant.id }, data: { paymentStatus: 'PENDING' } });
+        const contributionStatus = method === 'PAY_AT_VENUE' ? 'UNPAID' as const : 'PENDING' as const;
+        await tx.paymentContribution.update({ where: { id: participant.contribution.id }, data: { status: contributionStatus } });
+        await tx.bookingParticipant.update({ where: { id: participant.id }, data: { paymentStatus: contributionStatus } });
+        if (gameRoom) await tx.gameRoomShare.updateMany({
+          where: { gameRoomId: gameRoom.id, userId: request.auth!.userId },
+          data: { status: method === 'PAY_AT_VENUE' ? 'DUE_AT_VENUE' : 'PENDING' },
+        });
         await reconcileBookingPaymentState(tx, bookingId);
         const detailed = await tx.payment.findUnique({ where: { id: payment.id }, include: paymentDetailsInclude });
         if (!detailed) throw new HttpError(404, 'PAYMENT_NOT_FOUND', 'The payment was not found.');

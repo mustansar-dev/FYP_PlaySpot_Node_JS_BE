@@ -6,12 +6,12 @@ export const bookingDetailsInclude = {
   court: { select: { name: true } },
   customer: { select: { id: true, name: true } },
   items: true,
-  payments: { select: { id: true, userId: true, method: true, status: true, amountPaisa: true, purpose: true, refundMethod: true, refundReference: true, refundedAt: true } },
+  payments: { orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, method: true, status: true, amountPaisa: true, purpose: true, refundMethod: true, refundReference: true, refundedAt: true, createdAt: true } },
   participants: {
     include: {
       user: { select: { id: true, name: true } },
       contribution: { include: {
-        payments: { select: { id: true, userId: true, method: true, status: true, amountPaisa: true, purpose: true, refundMethod: true, refundReference: true, refundedAt: true } },
+        payments: { orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, method: true, status: true, amountPaisa: true, purpose: true, refundMethod: true, refundReference: true, refundedAt: true, createdAt: true } },
       } },
     },
     orderBy: { joinedAt: 'asc' },
@@ -94,6 +94,7 @@ export function bookingDto(booking: BookingDetails) {
       amountPaisa: payment.amountPaisa, amountPKR: paisaToPKR(payment.amountPaisa), purpose: payment.purpose,
       refundMethod: payment.refundMethod ?? null, refundReference: payment.refundReference ?? null,
       refundedAt: payment.refundedAt?.toISOString() ?? null,
+      createdAt: payment.createdAt.toISOString(),
     })),
     createdAt: booking.createdAt.toISOString(),
   };

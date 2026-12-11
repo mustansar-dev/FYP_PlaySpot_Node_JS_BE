@@ -91,6 +91,7 @@ async function main(): Promise<void> {
     },
     community: {
       prisma, accessSecret: config.JWT_ACCESS_SECRET!, realtime,
+      onlineProvider: { provider: gateway.provider, environment: gateway.environment },
       ...(chatAttachmentStorage ? { attachmentStorage: chatAttachmentStorage } : {}),
     },
     analytics: { prisma, accessSecret: config.JWT_ACCESS_SECRET! },

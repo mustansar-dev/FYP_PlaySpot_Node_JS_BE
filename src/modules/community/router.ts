@@ -62,6 +62,7 @@ interface CommunityRouterOptions {
   accessSecret: string;
   realtime: RealtimeHub;
   attachmentStorage?: ObjectStorage;
+  onlineProvider?: { provider: 'SAFEPAY' | 'DEVELOPMENT_MOCK'; environment: 'SANDBOX' | 'DEVELOPMENT' };
 }
 
 function invalid(
@@ -126,28 +127,131 @@ function inviteMatches(code: string, storedHash: string | null): boolean {
   );
 }
 
-function sharesForRoom(
+function sharesForMembers(
   totalCostPaisa: number,
-  capacity: number,
+  members: Array<{ userId: string; seatIndex: number }>,
   organizerUserId: string,
+  organizerStatus: 'DUE_AT_VENUE' | 'PENDING' = 'DUE_AT_VENUE',
 ) {
-  const base = Math.floor(totalCostPaisa / capacity);
-  const remainder = totalCostPaisa % capacity;
-  return Array.from({ length: capacity }, (_, seatIndex) => {
-    const amountPaisa = base + (seatIndex < remainder ? 1 : 0);
-    const organizerSeat = seatIndex === 0;
-    return {
-      seatIndex,
-      amountPaisa,
-      userId: organizerSeat ? organizerUserId : null,
-      status:
-        amountPaisa === 0
-          ? ('PAID' as const)
-          : organizerSeat
-          ? ('DUE_AT_VENUE' as const)
-          : ('OPEN' as const),
-    };
+  const ordered = [...members].sort((left, right) => left.seatIndex - right.seatIndex);
+  const base = ordered.length ? Math.floor(totalCostPaisa / ordered.length) : 0;
+  const remainder = ordered.length ? totalCostPaisa % ordered.length : 0;
+  return ordered.map((member, index) => ({
+    seatIndex: member.seatIndex,
+    amountPaisa: base + (index < remainder ? 1 : 0),
+    userId: member.userId,
+    status: base + (index < remainder ? 1 : 0) === 0
+      ? 'PAID' as const
+      : member.userId === organizerUserId
+        ? organizerStatus
+        : 'UNPAID' as const,
+  }));
+}
+
+function roomPaymentIsLocked(payment: {
+  status: string;
+  method: string;
+  providerReference: string | null;
+  checkoutUrl: string | null;
+  receipts: Array<{ status: string }>;
+}) {
+  return ['PROCESSING', 'PROOF_SUBMITTED', 'SUCCEEDED', 'REFUND_PENDING', 'REFUNDED'].includes(payment.status)
+    || (payment.method === 'ONLINE' && payment.status === 'PENDING' && Boolean(payment.providerReference || payment.checkoutUrl))
+    || payment.receipts.some(receipt => ['SUBMITTED', 'APPROVED'].includes(receipt.status));
+}
+
+/** Re-split a room reservation across the players who are actually in the room. */
+async function redistributeRoomShares(tx: Prisma.TransactionClient, input: {
+  roomId: string; bookingId: string; totalCostPaisa: number; organizerUserId: string;
+  members: Array<{ userId: string; seatIndex: number }>;
+}) {
+  if (input.totalCostPaisa <= 0 || !input.members.length) return;
+  await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT payment."id"
+    FROM "payments" AS payment
+    INNER JOIN "payment_contributions" AS contribution ON contribution."id" = payment."contribution_id"
+    INNER JOIN "booking_participants" AS participant ON participant."id" = contribution."booking_participant_id"
+    WHERE participant."booking_id" = ${input.bookingId}::uuid
+    FOR UPDATE OF payment
+  `);
+  await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT contribution."id"
+    FROM "payment_contributions" AS contribution
+    INNER JOIN "booking_participants" AS participant ON participant."id" = contribution."booking_participant_id"
+    WHERE participant."booking_id" = ${input.bookingId}::uuid
+    FOR UPDATE OF contribution, participant
+  `);
+  const participants = await tx.bookingParticipant.findMany({
+    where: { bookingId: input.bookingId },
+    include: { contribution: { include: { payments: { orderBy: { createdAt: 'desc' }, include: { receipts: { select: { status: true } } } } } } },
   });
+  if (participants.some(participant => participant.contribution && (
+    participant.contribution.amountPaidPaisa > 0
+    || participant.contribution.payments.some(roomPaymentIsLocked)
+  ))) {
+    throw new HttpError(
+      409,
+      'ROOM_SHARES_LOCKED',
+      'A room player has started or completed payment. The shares are locked, so the room roster cannot change.',
+    );
+  }
+  const participantByUser = new Map(participants.map(participant => [participant.userId, participant]));
+  const shares = sharesForMembers(input.totalCostPaisa, input.members, input.organizerUserId);
+  const allocations = shares.map(share => {
+    const participant = participantByUser.get(share.userId);
+    if (!participant?.contribution) {
+      throw new HttpError(409, 'ROOM_CONTRIBUTION_NOT_READY', 'A room player contribution could not be updated. Refresh the room and try again.');
+    }
+    const activePayments = participant.contribution.payments.filter(payment =>
+      ['PENDING', 'DUE_AT_VENUE', 'AWAITING_TRANSFER'].includes(payment.status),
+    );
+    const payment = activePayments[0];
+    const paymentStatus = payment?.status === 'DUE_AT_VENUE' ? 'DUE_AT_VENUE'
+      : payment?.status === 'PENDING' || payment?.status === 'AWAITING_TRANSFER' ? 'PENDING'
+        : share.status;
+    const rejectedPayment = !activePayments.length
+      ? participant.contribution.payments.find(item => item.status === 'REJECTED')
+      : undefined;
+    return { share, participant, activePayments, rejectedPayment, paymentStatus };
+  });
+
+  // Keep roster repricing to a handful of statements even for large rooms; these writes
+  // run on one interactive transaction connection, so per-player Prisma calls add latency.
+  await tx.$executeRaw(Prisma.sql`
+    INSERT INTO "game_room_shares" ("id", "game_room_id", "seat_index", "user_id", "amount_paisa", "status")
+    SELECT gen_random_uuid(), ${input.roomId}::uuid, seat."seat_index", seat."user_id"::uuid,
+           seat."amount_paisa", seat."status"::"room_share_status"
+    FROM (VALUES ${Prisma.join(allocations.map(({ share, paymentStatus }) => Prisma.sql`
+      (${share.seatIndex}, ${share.userId}, ${share.amountPaisa}, ${paymentStatus})
+    `))}) AS seat("seat_index", "user_id", "amount_paisa", "status")
+    ON CONFLICT ("game_room_id", "seat_index") DO UPDATE SET
+      "user_id" = EXCLUDED."user_id", "amount_paisa" = EXCLUDED."amount_paisa", "status" = EXCLUDED."status"
+  `);
+  await tx.$executeRaw(Prisma.sql`
+    UPDATE "booking_participants" AS participant SET "share_paisa" = allocation."amount_paisa"
+    FROM (VALUES ${Prisma.join(allocations.map(({ share, participant }) => Prisma.sql`
+      (${participant.id}::uuid, ${share.amountPaisa})
+    `))}) AS allocation("participant_id", "amount_paisa")
+    WHERE participant."id" = allocation."participant_id"
+  `);
+  await tx.$executeRaw(Prisma.sql`
+    UPDATE "payment_contributions" AS contribution SET "amount_due_paisa" = allocation."amount_paisa"
+    FROM (VALUES ${Prisma.join(allocations.map(({ share, participant }) => Prisma.sql`
+      (${participant.contribution!.id}::uuid, ${share.amountPaisa})
+    `))}) AS allocation("contribution_id", "amount_paisa")
+    WHERE contribution."id" = allocation."contribution_id"
+  `);
+  const paymentAllocations = allocations.flatMap(({ share, activePayments, rejectedPayment }) =>
+    [...activePayments, ...(rejectedPayment ? [rejectedPayment] : [])]
+      .map(payment => ({ paymentId: payment.id, amountPaisa: share.amountPaisa })),
+  );
+  if (paymentAllocations.length) await tx.$executeRaw(Prisma.sql`
+    UPDATE "payments" AS payment SET "amount_paisa" = allocation."amount_paisa"
+    FROM (VALUES ${Prisma.join(paymentAllocations.map(allocation => Prisma.sql`
+      (${allocation.paymentId}::uuid, ${allocation.amountPaisa})
+    `))}) AS allocation("payment_id", "amount_paisa")
+    WHERE payment."id" = allocation."payment_id"
+  `);
 }
 
 function assertTournamentCourtSchedule(
@@ -339,7 +443,7 @@ function roomDto(room: {
           .replaceAll('_', '-'),
       };
     }),
-    paymentShares: (room.shares ?? []).map(share => ({
+    paymentShares: (room.shares ?? []).filter(share => share.userId !== null).map(share => ({
       id: share.id,
       seatIndex: share.seatIndex,
       userId: share.userId,
@@ -426,11 +530,11 @@ async function releaseRoomSeat(
       }
       await tx.paymentContribution.update({
         where: { id: participant.contribution.id },
-        data: { status: 'FAILED' },
+        data: { amountDuePaisa: 0, status: 'FAILED' },
       });
       await tx.bookingParticipant.update({
         where: { id: participant.id },
-        data: { paymentStatus: 'FAILED' },
+        data: { sharePaisa: 0, paymentStatus: 'FAILED' },
       });
     }
   }
@@ -656,6 +760,7 @@ export function createCommunityRouter({
   accessSecret,
   realtime,
   attachmentStorage,
+  onlineProvider = { provider: 'SAFEPAY', environment: 'SANDBOX' },
 }: CommunityRouterOptions): Router {
   const router = Router();
   const publish = (
@@ -862,13 +967,6 @@ export function createCommunityRouter({
       }
       try {
         const input = parsed.data;
-        if (input.courtId && input.paymentMode !== 'PAY_AT_VENUE') {
-          throw new HttpError(
-            400,
-            'ROOM_PAYMENT_METHOD_UNAVAILABLE',
-            'Court-hosted room shares are due at the venue. Create a normal booking to use online or bank-transfer checkout.',
-          );
-        }
         const inviteCode =
           input.visibility === 'PRIVATE'
             ? randomBytes(32).toString('base64url')
@@ -1037,12 +1135,9 @@ export function createCommunityRouter({
                 'INVALID_ROOM_PRICE',
                 'The room court price is outside the supported range.',
               );
-            const seatShares = sharesForRoom(
-              totalCostPaisa,
-              input.capacity,
-              request.auth!.userId,
-            );
-            const organizerShare = seatShares[0]!.amountPaisa;
+            const organizerShare = totalCostPaisa;
+            const roomPaymentStatus = input.paymentMode === 'ONLINE' ? 'PENDING' as const
+              : input.paymentMode === 'BANK_TRANSFER' ? 'PENDING' as const : 'DUE_AT_VENUE' as const;
             const booking = await tx.booking.create({
               data: {
                 venueId: court.venueId,
@@ -1051,8 +1146,8 @@ export function createCommunityRouter({
                 createdByUserId: request.auth!.userId,
                 source: 'APP',
                 status: 'CONFIRMED',
-                paymentMode: 'PAY_AT_VENUE',
-                paymentStatus: totalCostPaisa ? 'DUE_AT_VENUE' : 'PAID',
+                paymentMode: input.paymentMode,
+                paymentStatus: totalCostPaisa ? roomPaymentStatus : 'PAID',
                 startsAt: input.startsAt,
                 endsAt: input.endsAt,
                 timeZone: court.venue.timeZone,
@@ -1066,12 +1161,12 @@ export function createCommunityRouter({
                     userId: request.auth!.userId,
                     isOrganizer: true,
                     sharePaisa: organizerShare,
-                    paymentStatus: totalCostPaisa ? 'UNPAID' : 'PAID',
+                    paymentStatus: totalCostPaisa ? (input.paymentMode === 'PAY_AT_VENUE' ? 'UNPAID' : 'PENDING') : 'PAID',
                     contribution: {
                       create: {
                         amountDuePaisa: organizerShare,
                         amountPaidPaisa: 0,
-                        status: totalCostPaisa ? 'UNPAID' : 'PAID',
+                        status: totalCostPaisa ? (input.paymentMode === 'PAY_AT_VENUE' ? 'UNPAID' : 'PENDING') : 'PAID',
                       },
                     },
                   },
@@ -1094,37 +1189,39 @@ export function createCommunityRouter({
                   'ROOM_CONTRIBUTION_FAILED',
                   'The organizer payment share could not be created.',
                 );
+              const paymentStatus = input.paymentMode === 'ONLINE' ? 'PENDING' as const
+                : input.paymentMode === 'BANK_TRANSFER' ? 'AWAITING_TRANSFER' as const : 'DUE_AT_VENUE' as const;
               const payment = await tx.payment.create({
                 data: {
                   userId: request.auth!.userId,
-                  provider: 'MANUAL',
-                  method: 'PAY_AT_VENUE',
-                  environment: 'MANUAL',
+                  provider: input.paymentMode === 'ONLINE' ? onlineProvider.provider : 'MANUAL',
+                  method: input.paymentMode,
+                  environment: input.paymentMode === 'ONLINE' ? onlineProvider.environment : 'MANUAL',
                   purpose: 'BOOKING_CONTRIBUTION',
-                  status: 'DUE_AT_VENUE',
+                  status: paymentStatus,
                   amountPaisa: organizerShare,
                   currency: 'PKR',
                   contributionId,
                   idempotencyKey: `game-room:${roomId}:seat:0`,
                 },
               });
-              await tx.paymentStatusAudit.create({
-                data: {
+              if (input.paymentMode !== 'ONLINE') await tx.paymentStatusAudit.create({ data: {
                   paymentId: payment.id,
                   actorUserId: request.auth!.userId,
                   previousStatus: null,
-                  newStatus: 'DUE_AT_VENUE',
+                  newStatus: paymentStatus,
                   amountPaisa: organizerShare,
-                  reason: 'GAME_ROOM_ORGANIZER_SHARE_DUE_AT_VENUE',
-                },
-              });
+                  reason: input.paymentMode === 'BANK_TRANSFER' ? 'GAME_ROOM_ORGANIZER_BANK_TRANSFER_SELECTED' : 'GAME_ROOM_ORGANIZER_SHARE_DUE_AT_VENUE',
+                } });
             }
           }
 
-          const totalCostPaisaShares = sharesForRoom(
+          // At creation the organizer is the only joined player, so their share is the full price.
+          const totalCostPaisaShares = sharesForMembers(
             totalCostPaisa,
-            input.capacity,
+            [{ userId: request.auth!.userId, seatIndex: 0 }],
             request.auth!.userId,
+            input.paymentMode === 'PAY_AT_VENUE' ? 'DUE_AT_VENUE' : 'PENDING',
           );
           const createdRoom = await tx.gameRoom.create({
             data: {
@@ -1144,7 +1241,7 @@ export function createCommunityRouter({
                 : null,
               capacity: input.capacity,
               totalCostPaisa,
-              perPlayerSharePaisa: Math.floor(totalCostPaisa / input.capacity),
+              perPlayerSharePaisa: totalCostPaisa,
               paymentMode: input.paymentMode,
               members: {
                 create: {
@@ -1176,17 +1273,20 @@ export function createCommunityRouter({
             include: roomInclude,
           });
           const roomNotification =
-            input.visibility === 'PUBLIC' && venue && tx.notification?.create
+            venue && tx.notification?.create
               ? await tx.notification.create({
                   data: {
                     userId: venue.vendorProfile.ownerUserId,
-                    type: 'SYSTEM',
-                    title: 'New public game room at your venue',
-                    body: `${createdRoom.title} was created at ${venue.name}.`,
+                    type: 'BOOKING',
+                    title: bookingId ? 'New game room booking' : 'New game room at your venue',
+                    body: bookingId
+                      ? `${createdRoom.title} reserved ${venue.name}. The organizer's payment method is ${input.paymentMode.replaceAll('_', ' ').toLowerCase()}.`
+                      : `${createdRoom.title} was created at ${venue.name}.`,
                     payload: {
-                      kind: 'GAME_ROOM_CREATED',
+                      kind: bookingId ? 'GAME_ROOM_BOOKED' : 'GAME_ROOM_CREATED',
                       gameRoomId: createdRoom.id,
                       venueId: venue.id,
+                      ...(bookingId ? { bookingId } : {}),
                     },
                   },
                 })
@@ -1453,8 +1553,7 @@ export function createCommunityRouter({
             data.endsAt = input.endsAt;
           }
 
-          // Capacity: shares are recalculated, so it can only change while nobody else is paying for a seat.
-          let shares: ReturnType<typeof sharesForRoom> | null = null;
+          // Capacity is a maximum. It never determines the per-player price; the current roster does.
           if (
             input.capacity !== undefined &&
             input.capacity !== room.capacity
@@ -1475,27 +1574,7 @@ export function createCommunityRouter({
                 'Players are sitting in seats above the new capacity. Remove them first or choose a larger size.',
               );
             }
-            if (
-              room.totalCostPaisa > 0 &&
-              room.members.some(
-                member => member.userId !== room.organizerUserId,
-              )
-            ) {
-              throw new HttpError(
-                409,
-                'ROOM_CAPACITY_LOCKED',
-                'Paid court rooms can change size only before other players join, because their shares are already set.',
-              );
-            }
-            shares = sharesForRoom(
-              room.totalCostPaisa,
-              input.capacity,
-              room.organizerUserId,
-            );
             data.capacity = input.capacity;
-            data.perPlayerSharePaisa = Math.floor(
-              room.totalCostPaisa / input.capacity,
-            );
             data.status =
               room.members.length >= input.capacity ? 'FULL' : 'OPEN';
           }
@@ -1512,58 +1591,6 @@ export function createCommunityRouter({
           }
 
           await tx.gameRoom.update({ where: { id: roomId }, data });
-          if (shares) {
-            const organizerShare = shares[0]!;
-            await tx.gameRoomShare.deleteMany({
-              where: { gameRoomId: roomId, userId: null },
-            });
-            await tx.gameRoomShare.updateMany({
-              where: { gameRoomId: roomId, seatIndex: 0 },
-              data: { amountPaisa: organizerShare.amountPaisa },
-            });
-            await tx.gameRoomShare.createMany({
-              data: shares
-                .filter(
-                  share =>
-                    share.seatIndex > 0 &&
-                    !room.members.some(
-                      member => member.seatIndex === share.seatIndex,
-                    ),
-                )
-                .map(share => ({ ...share, gameRoomId: roomId })),
-            });
-            if (room.bookingId && room.totalCostPaisa > 0) {
-              const participant = await tx.bookingParticipant.findUnique({
-                where: {
-                  bookingId_userId: {
-                    bookingId: room.bookingId,
-                    userId: room.organizerUserId,
-                  },
-                },
-                include: { contribution: true },
-              });
-              if (
-                participant?.contribution &&
-                participant.contribution.amountPaidPaisa === 0
-              ) {
-                await tx.bookingParticipant.update({
-                  where: { id: participant.id },
-                  data: { sharePaisa: organizerShare.amountPaisa },
-                });
-                await tx.paymentContribution.update({
-                  where: { id: participant.contribution.id },
-                  data: { amountDuePaisa: organizerShare.amountPaisa },
-                });
-                await tx.payment.updateMany({
-                  where: {
-                    contributionId: participant.contribution.id,
-                    status: 'DUE_AT_VENUE',
-                  },
-                  data: { amountPaisa: organizerShare.amountPaisa },
-                });
-              }
-            }
-          }
           if (input.title !== undefined)
             await tx.conversation.updateMany({
               where: { gameRoomId: roomId },
@@ -1579,7 +1606,9 @@ export function createCommunityRouter({
             input.locationLabel !== room.locationLabel
               ? 'location'
               : null,
-            shares ? 'size' : null,
+            input.capacity !== undefined && input.capacity !== room.capacity
+              ? 'size'
+              : null,
           ].filter((item): item is string => Boolean(item));
           const notifications = changes.length
             ? await Promise.all(
@@ -1693,7 +1722,10 @@ export function createCommunityRouter({
           );
           const room = await tx.gameRoom.findUnique({
             where: { id: roomId },
-            include: { members: { select: { userId: true, seatIndex: true } } },
+            include: {
+              members: { select: { userId: true, seatIndex: true } },
+              venue: { select: { id: true, name: true, vendorProfile: { select: { ownerUserId: true } } } },
+            },
           });
           if (!room || room.status !== 'OPEN' || room.startsAt <= new Date())
             throw new HttpError(
@@ -1731,30 +1763,7 @@ export function createCommunityRouter({
           );
           let seatIndex = 0;
           while (occupied.has(seatIndex)) seatIndex += 1;
-          const share = room.bookingId
-            ? await tx.gameRoomShare.findUnique({
-                where: {
-                  gameRoomId_seatIndex: { gameRoomId: roomId, seatIndex },
-                },
-              })
-            : null;
-          if (
-            room.bookingId &&
-            (!share || share.status !== 'OPEN' || share.userId)
-          ) {
-            throw new HttpError(
-              409,
-              'ROOM_SHARE_UNAVAILABLE',
-              'This room seat is no longer available.',
-            );
-          }
           if (room.bookingId) {
-            if (!share)
-              throw new HttpError(
-                409,
-                'ROOM_SHARE_UNAVAILABLE',
-                'This room seat is no longer available.',
-              );
             const booking = await tx.booking.findUnique({
               where: { id: room.bookingId },
               select: { id: true, status: true, startsAt: true },
@@ -1779,95 +1788,36 @@ export function createCommunityRouter({
               },
               include: { contribution: true },
             });
-            if (
-              priorParticipant?.contribution &&
-              priorParticipant.contribution.amountPaidPaisa > 0
-            ) {
-              throw new HttpError(
-                409,
-                'ROOM_SHARE_ALREADY_PAID',
-                'This player already paid a share for this venue booking.',
-              );
+            if (priorParticipant?.contribution && priorParticipant.contribution.amountPaidPaisa > 0) {
+              throw new HttpError(409, 'ROOM_SHARE_ALREADY_PAID', 'This player already paid a share for this venue booking.');
             }
-            const amountDuePaisa = share.amountPaisa;
-            const contributionStatus =
-              amountDuePaisa === 0 ? ('PAID' as const) : ('UNPAID' as const);
-            const participant = priorParticipant
-              ? await tx.bookingParticipant.update({
-                  where: { id: priorParticipant.id },
-                  data: {
-                    sharePaisa: amountDuePaisa,
-                    paymentStatus: contributionStatus,
-                    contribution: {
-                      upsert: {
-                        create: {
-                          amountDuePaisa,
-                          amountPaidPaisa: 0,
-                          status: contributionStatus,
-                        },
-                        update: {
-                          amountDuePaisa,
-                          amountPaidPaisa: 0,
-                          status: contributionStatus,
-                        },
-                      },
-                    },
-                  },
-                  include: { contribution: true },
-                })
-              : await tx.bookingParticipant.create({
-                  data: {
-                    bookingId: booking.id,
-                    userId: request.auth!.userId,
-                    sharePaisa: amountDuePaisa,
-                    paymentStatus: contributionStatus,
-                    contribution: {
-                      create: {
-                        amountDuePaisa,
-                        amountPaidPaisa: 0,
-                        status: contributionStatus,
-                      },
-                    },
-                  },
-                  include: { contribution: true },
-                });
-            if (amountDuePaisa > 0 && participant.contribution) {
-              const payment = await tx.payment.create({
+            if (priorParticipant) {
+              await tx.bookingParticipant.update({
+                where: { id: priorParticipant.id },
                 data: {
+                  sharePaisa: 0,
+                  paymentStatus: 'UNPAID',
+                  contribution: {
+                    upsert: {
+                      create: { amountDuePaisa: 0, amountPaidPaisa: 0, status: 'UNPAID' },
+                      update: { amountDuePaisa: 0, amountPaidPaisa: 0, status: 'UNPAID' },
+                    },
+                  },
+                },
+              });
+            } else {
+              await tx.bookingParticipant.create({
+                data: {
+                  bookingId: booking.id,
                   userId: request.auth!.userId,
-                  provider: 'MANUAL',
-                  method: 'PAY_AT_VENUE',
-                  environment: 'MANUAL',
-                  purpose: 'BOOKING_CONTRIBUTION',
-                  status: 'DUE_AT_VENUE',
-                  amountPaisa: amountDuePaisa,
-                  currency: 'PKR',
-                  contributionId: participant.contribution.id,
-                  idempotencyKey: `game-room:${roomId}:member:${
-                    request.auth!.userId
-                  }:${randomUUID()}`,
-                },
-              });
-              await tx.paymentStatusAudit.create({
-                data: {
-                  paymentId: payment.id,
-                  actorUserId: request.auth!.userId,
-                  previousStatus: null,
-                  newStatus: 'DUE_AT_VENUE',
-                  amountPaisa: amountDuePaisa,
-                  reason: 'GAME_ROOM_MEMBER_SHARE_DUE_AT_VENUE',
-                },
+                  sharePaisa: 0,
+                  paymentStatus: 'UNPAID',
+                  contribution: {
+                    create: { amountDuePaisa: 0, amountPaidPaisa: 0, status: 'UNPAID' },
+                    },
+                  },
               });
             }
-            await tx.gameRoomShare.update({
-              where: {
-                gameRoomId_seatIndex: { gameRoomId: roomId, seatIndex },
-              },
-              data: {
-                userId: request.auth!.userId,
-                status: amountDuePaisa === 0 ? 'PAID' : 'DUE_AT_VENUE',
-              },
-            });
           }
           await tx.gameRoomMember.create({
             data: {
@@ -1891,15 +1841,42 @@ export function createCommunityRouter({
           const count = room.members.length + 1;
           await tx.gameRoom.update({
             where: { id: roomId },
-            data: { status: count >= room.capacity ? 'FULL' : 'OPEN' },
+            data: {
+              status: count >= room.capacity ? 'FULL' : 'OPEN',
+              perPlayerSharePaisa: count ? Math.floor(room.totalCostPaisa / count) : 0,
+            },
           });
+          if (room.bookingId && room.totalCostPaisa > 0) {
+            await redistributeRoomShares(tx, {
+              roomId, bookingId: room.bookingId, totalCostPaisa: room.totalCostPaisa,
+              organizerUserId: room.organizerUserId,
+              members: [...room.members, { userId: request.auth!.userId, seatIndex }],
+            });
+          }
+          const joinedPlayer = await tx.user.findUnique({ where: { id: request.auth!.userId }, select: { name: true } });
+          const notification = room.venue && room.venue.vendorProfile.ownerUserId !== request.auth!.userId && tx.notification?.create
+            ? await tx.notification.create({ data: {
+                userId: room.venue.vendorProfile.ownerUserId,
+                type: 'BOOKING',
+                title: 'Player joined a game room',
+                body: `${joinedPlayer?.name || 'A player'} joined ${room.title} at ${room.venue.name}. The room now has ${count} joined player${count === 1 ? '' : 's'}.`,
+                payload: {
+                  kind: 'GAME_ROOM_PLAYER_JOINED', gameRoomId: roomId, venueId: room.venue.id,
+                  ...(room.bookingId ? { bookingId: room.bookingId } : {}),
+                  playerUserId: request.auth!.userId,
+                },
+              } })
+            : null;
           return {
             joined: true,
             memberCount: count,
             status: count >= room.capacity ? 'FULL' : 'OPEN',
+            notification,
           };
         });
-        response.status(200).json(apiSuccess(result));
+        publish([result.notification]);
+        const { notification: _notification, ...body } = result;
+        response.status(200).json(apiSuccess(body));
       } catch (error) {
         next(error);
       }
@@ -1924,7 +1901,8 @@ export function createCommunityRouter({
               status: true,
               organizerUserId: true,
               bookingId: true,
-              members: { select: { userId: true } },
+              totalCostPaisa: true,
+              members: { select: { userId: true, seatIndex: true } },
             },
           });
           if (!room)
@@ -1959,9 +1937,16 @@ export function createCommunityRouter({
                 userId: request.auth!.userId,
               },
             });
-          const remaining = Math.max(0, room.members.length - 1);
+          const members = room.members.filter(member => member.userId !== request.auth!.userId);
+          const remaining = members.length;
           const status = room.status === 'FULL' ? 'OPEN' : room.status;
-          await tx.gameRoom.update({ where: { id: roomId }, data: { status } });
+          await tx.gameRoom.update({ where: { id: roomId }, data: {
+            status, perPlayerSharePaisa: remaining ? Math.floor(room.totalCostPaisa / remaining) : 0,
+          } });
+          if (room.bookingId && room.totalCostPaisa > 0) await redistributeRoomShares(tx, {
+            roomId, bookingId: room.bookingId, totalCostPaisa: room.totalCostPaisa,
+            organizerUserId: room.organizerUserId, members,
+          });
           return { left: true, memberCount: remaining, status };
         });
         response.status(200).json(apiSuccess(result));
@@ -1991,7 +1976,8 @@ export function createCommunityRouter({
               status: true,
               capacity: true,
               bookingId: true,
-              members: { select: { userId: true } },
+              totalCostPaisa: true,
+              members: { select: { userId: true, seatIndex: true } },
             },
           });
           if (!room || room.organizerUserId !== request.auth!.userId)
@@ -2034,7 +2020,14 @@ export function createCommunityRouter({
             room.status === 'FULL' && memberCount < room.capacity
               ? 'OPEN'
               : room.status;
-          await tx.gameRoom.update({ where: { id: roomId }, data: { status } });
+          const members = room.members.filter(member => member.userId !== targetUserId);
+          await tx.gameRoom.update({ where: { id: roomId }, data: {
+            status, perPlayerSharePaisa: memberCount ? Math.floor(room.totalCostPaisa / memberCount) : 0,
+          } });
+          if (room.bookingId && room.totalCostPaisa > 0) await redistributeRoomShares(tx, {
+            roomId, bookingId: room.bookingId, totalCostPaisa: room.totalCostPaisa,
+            organizerUserId: room.organizerUserId, members,
+          });
           return { removed: true, memberCount, status };
         });
         response.status(200).json(apiSuccess(result));

@@ -38,7 +38,10 @@ export interface AppOptions {
     onlineProvider: { provider: 'SAFEPAY' | 'DEVELOPMENT_MOCK'; environment: 'SANDBOX' | 'DEVELOPMENT' };
   };
   payments?: { prisma: PrismaClient; accessSecret: string; gateway: PaymentGateway; storage?: PaymentReceiptStorage; nodeEnv: 'development' | 'test' | 'production'; realtime?: RealtimeHub };
-  community?: { prisma: PrismaClient; accessSecret: string; realtime: RealtimeHub; attachmentStorage?: ObjectStorage };
+  community?: {
+    prisma: PrismaClient; accessSecret: string; realtime: RealtimeHub; attachmentStorage?: ObjectStorage;
+    onlineProvider?: { provider: 'SAFEPAY' | 'DEVELOPMENT_MOCK'; environment: 'SANDBOX' | 'DEVELOPMENT' };
+  };
   analytics?: { prisma: PrismaClient; accessSecret: string };
   notifications?: { prisma: PrismaClient; accessSecret: string; realtime?: RealtimeHub };
   maps?: { geoapifyApiKey?: string };
