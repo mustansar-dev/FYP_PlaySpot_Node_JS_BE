@@ -55,6 +55,8 @@ function setup(options: {
 } = {}) {
   const role = options.role ?? 'PLAYER';
   const userId = role === 'PLAYER' ? playerId : vendorId;
+  let transactionOpen = false;
+  const notificationCreatedInsideTransaction = vi.fn();
   const prisma = {
     user: { findUnique: vi.fn(async () => ({ id: userId, role, status: 'ACTIVE' })) },
     payment: {
@@ -65,9 +67,17 @@ function setup(options: {
       updateMany: vi.fn(async () => ({ count: 1 })),
       update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({ ...(options.payment ?? paymentRecord()), ...data })),
     },
-    $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => callback(prisma)),
+    $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => {
+      transactionOpen = true;
+      try { return await callback(prisma); }
+      finally { transactionOpen = false; }
+    }),
     $queryRaw: vi.fn(async () => []),
     paymentStatusAudit: { create: vi.fn(async () => ({})), createMany: vi.fn(async () => ({ count: 0 })) },
+    notification: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+      if (transactionOpen) notificationCreatedInsideTransaction();
+      return { id: 'notification-id', readAt: null, createdAt: new Date(), ...data };
+    }) },
     paymentReceipt: {
       create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'receipt-id', ...data })),
       update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'receipt-id', ...data })),
@@ -92,7 +102,7 @@ function setup(options: {
   app.use('/api/v1', createPaymentRouter({ prisma, accessSecret: secret, gateway, storage, nodeEnv: 'test' }));
   app.use(errorHandler);
   const token = createAccessToken(userId, role, secret);
-  return { app, token, prisma, storage, gateway };
+  return { app, token, prisma, storage, gateway, notificationCreatedInsideTransaction };
 }
 
 describe('payment route safety', () => {
@@ -244,7 +254,7 @@ describe('payment route safety', () => {
   it('lets the venue vendor approve a submitted bank transfer receipt', async () => {
     const payment = paymentRecord({ ownerId: vendorId, method: 'BANK_TRANSFER', status: 'PROOF_SUBMITTED', provider: 'MANUAL' });
     payment.receipts = [{ id: 'receipt-id', storagePath: `${playerId}/${paymentId}/receipt.pdf`, fileName: 'receipt.pdf', mimeType: 'application/pdf', sizeBytes: 100, status: 'SUBMITTED', submittedAt: new Date(), reviewedAt: null, rejectionReason: null }];
-    const { app, token, prisma } = setup({ role: 'VENDOR', payment });
+    const { app, token, prisma, notificationCreatedInsideTransaction } = setup({ role: 'VENDOR', payment });
     const response = await request(app).post(`/api/v1/vendors/me/payments/${paymentId}/approve-transfer`)
       .set('Authorization', `Bearer ${token}`).send({});
 
@@ -254,12 +264,35 @@ describe('payment route safety', () => {
       where: { id: 'receipt-id' }, data: expect.objectContaining({ status: 'APPROVED', reviewedByUserId: vendorId }),
     }));
     expect(prisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'SUCCEEDED' }) }));
+    expect(prisma.notification.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+      userId: playerId, type: 'PAYMENT', title: 'Bank transfer approved',
+    }) }));
+    expect(notificationCreatedInsideTransaction).not.toHaveBeenCalled();
+  });
+
+  it('keeps an approved transfer successful if post-commit notification persistence fails', async () => {
+    const payment = paymentRecord({ ownerId: vendorId, method: 'BANK_TRANSFER', status: 'PROOF_SUBMITTED', provider: 'MANUAL' });
+    payment.receipts = [{ id: 'receipt-id', storagePath: `${playerId}/${paymentId}/receipt.pdf`, fileName: 'receipt.pdf', mimeType: 'application/pdf', sizeBytes: 100, status: 'SUBMITTED', submittedAt: new Date(), reviewedAt: null, rejectionReason: null }];
+    const { app, token, prisma } = setup({ role: 'VENDOR', payment });
+    vi.mocked(prisma.notification.create).mockRejectedValueOnce(new Error('notification storage unavailable'));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const response = await request(app).post(`/api/v1/vendors/me/payments/${paymentId}/approve-transfer`)
+        .set('Authorization', `Bearer ${token}`).send({});
+
+      expect(response.status).toBe(200);
+      expect(response.body.data.approved).toBe(true);
+      expect(prisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'SUCCEEDED' }) }));
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('lets the venue vendor reject a submitted receipt and bounds the audit reason', async () => {
     const payment = paymentRecord({ ownerId: vendorId, method: 'BANK_TRANSFER', status: 'PROOF_SUBMITTED', provider: 'MANUAL' });
     payment.receipts = [{ id: 'receipt-id', storagePath: `${playerId}/${paymentId}/receipt.pdf`, fileName: 'receipt.pdf', mimeType: 'application/pdf', sizeBytes: 100, status: 'SUBMITTED', submittedAt: new Date(), reviewedAt: null, rejectionReason: null }];
-    const { app, token, prisma } = setup({ role: 'VENDOR', payment });
+    const { app, token, prisma, notificationCreatedInsideTransaction } = setup({ role: 'VENDOR', payment });
     const reason = 'R'.repeat(500);
     const response = await request(app).post(`/api/v1/vendors/me/payments/${paymentId}/reject-transfer`)
       .set('Authorization', `Bearer ${token}`).send({ reason });
@@ -272,6 +305,10 @@ describe('payment route safety', () => {
     const audit = vi.mocked(prisma.paymentStatusAudit.create).mock.calls[0]?.[0] as { data?: { reason?: string } } | undefined;
     expect(audit?.data?.reason).toHaveLength(500);
     expect(prisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'REJECTED' }) }));
+    expect(prisma.notification.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+      userId: playerId, type: 'PAYMENT', title: 'Bank transfer receipt rejected',
+    }) }));
+    expect(notificationCreatedInsideTransaction).not.toHaveBeenCalled();
   });
 
   it('does not let a different vendor mark another venue cash payment collected', async () => {

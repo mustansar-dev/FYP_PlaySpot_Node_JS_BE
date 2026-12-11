@@ -1,4 +1,4 @@
-import { Prisma } from '../../generated/prisma/client.js';
+import { Prisma, type PrismaClient } from '../../generated/prisma/client.js';
 import { paisaToPKR } from '../bookings/service.js';
 
 export const paymentDetailsInclude = {
@@ -160,7 +160,7 @@ export async function transitionPaymentInTransaction(tx: Prisma.TransactionClien
   actorUserId: string | null;
   reason: string;
   now?: Date;
-}): Promise<{ payment: PaymentDetails; changed: boolean; notification: CreatedNotification | null }> {
+}): Promise<{ payment: PaymentDetails; changed: boolean; notification: PaymentNotificationDraft | null }> {
   await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "payments" WHERE "id" = ${input.paymentId}::uuid FOR UPDATE`);
   const current = await tx.payment.findUnique({ where: { id: input.paymentId }, include: paymentDetailsInclude });
   if (!current) throw new Error('PAYMENT_NOT_FOUND');
@@ -227,7 +227,7 @@ export async function transitionPaymentInTransaction(tx: Prisma.TransactionClien
         : input.newStatus === 'CANCELLED'
           ? { kind: 'PAYMENT_CANCELLED', title: 'Payment cancelled', body: `The payment for ${subject} was cancelled.` }
           : { kind: 'PAYMENT_EXPIRED', title: 'Payment expired', body: `The payment for ${subject} expired before it was completed.` };
-  const notification = await createPaymentUpdateNotification(tx, fresh, update);
+  const notification = buildPaymentUpdateNotification(fresh, update);
   return { payment: fresh, changed: true, notification };
 }
 
@@ -243,20 +243,39 @@ export interface CreatedNotification {
   id: string; userId: string; type: string; title: string; body: string; payload: unknown; readAt: Date | null; createdAt: Date;
 }
 
-export async function createPaymentUpdateNotification(tx: Prisma.TransactionClient, payment: PaymentDetails, input: {
+export interface PaymentNotificationDraft {
+  userId: string;
+  type: 'PAYMENT';
+  title: string;
+  body: string;
+  payload: { kind: string; paymentId: string; bookingId?: string; tournamentId?: string };
+}
+
+export function buildPaymentUpdateNotification(payment: PaymentDetails, input: {
   kind: string; title: string; body: string;
-}): Promise<CreatedNotification | null> {
-  if (!payment.userId || !tx.notification?.create) return null;
+}): PaymentNotificationDraft | null {
+  if (!payment.userId) return null;
   const booking = relatedBooking(payment);
   const tournament = relatedTournament(payment);
-  return tx.notification.create({ data: {
+  return {
     userId: payment.userId, type: 'PAYMENT', title: input.title, body: input.body.slice(0, 1000),
     payload: {
       kind: input.kind, paymentId: payment.id,
       ...(booking ? { bookingId: booking.id } : {}),
       ...(tournament ? { tournamentId: tournament.id } : {}),
     },
-  } });
+  };
+}
+
+/** Persist after the payment transaction commits; notification storage must not hold up settlement. */
+export async function persistPaymentUpdateNotification(prisma: PrismaClient, draft: PaymentNotificationDraft | null): Promise<CreatedNotification | null> {
+  if (!draft) return null;
+  try {
+    return await prisma.notification.create({ data: draft });
+  } catch (error) {
+    console.error(`[payments:notification] Failed to persist update: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    return null;
+  }
 }
 
 /**
