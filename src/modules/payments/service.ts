@@ -86,15 +86,15 @@ export async function reconcileBookingPaymentState(tx: Prisma.TransactionClient,
   });
   if (!booking) return;
 
-  const [contributions, directPayments, allPayments] = await Promise.all([
-    tx.paymentContribution.findMany({
-      where: { bookingParticipant: { bookingId } }, select: { amountDuePaisa: true, amountPaidPaisa: true },
-    }),
-    tx.payment.findMany({ where: { bookingId }, select: { status: true, amountPaisa: true } }),
-    tx.payment.findMany({
-      where: { contribution: { bookingParticipant: { bookingId } } }, select: { status: true },
-    }),
-  ]);
+  // An interactive transaction uses one PostgreSQL connection. Keep its queries sequential;
+  // issuing these concurrently makes node-postgres queue client.query() calls on that connection.
+  const contributions = await tx.paymentContribution.findMany({
+    where: { bookingParticipant: { bookingId } }, select: { amountDuePaisa: true, amountPaidPaisa: true },
+  });
+  const directPayments = await tx.payment.findMany({ where: { bookingId }, select: { status: true, amountPaisa: true } });
+  const allPayments = await tx.payment.findMany({
+    where: { contribution: { bookingParticipant: { bookingId } } }, select: { status: true },
+  });
 
   const contributionPaid = contributions.reduce((sum, contribution) => sum + contribution.amountPaidPaisa, 0);
   const directPaid = directPayments.reduce((sum, payment) => sum + (payment.status === 'SUCCEEDED' ? payment.amountPaisa : 0), 0);
@@ -160,9 +160,14 @@ export async function transitionPaymentInTransaction(tx: Prisma.TransactionClien
   actorUserId: string | null;
   reason: string;
   now?: Date;
+  /** Supply only when this transaction has already locked and loaded this payment. */
+  lockedPayment?: PaymentDetails;
 }): Promise<{ payment: PaymentDetails; changed: boolean; notification: PaymentNotificationDraft | null }> {
-  await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "payments" WHERE "id" = ${input.paymentId}::uuid FOR UPDATE`);
-  const current = await tx.payment.findUnique({ where: { id: input.paymentId }, include: paymentDetailsInclude });
+  let current = input.lockedPayment;
+  if (!current) {
+    await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "payments" WHERE "id" = ${input.paymentId}::uuid FOR UPDATE`);
+    current = await tx.payment.findUnique({ where: { id: input.paymentId }, include: paymentDetailsInclude }) ?? undefined;
+  }
   if (!current) throw new Error('PAYMENT_NOT_FOUND');
   if (current.status === input.newStatus || ['SUCCEEDED', 'REFUNDED', 'REFUND_PENDING'].includes(current.status)) {
     return { payment: current, changed: false, notification: null };

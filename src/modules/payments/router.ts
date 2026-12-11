@@ -805,8 +805,9 @@ export function createPaymentRouter({
         } });
         return transitionPaymentInTransaction(tx, {
           paymentId, newStatus: 'SUCCEEDED', actorUserId: request.auth!.userId, reason: 'VENDOR_APPROVED_BANK_TRANSFER',
+          lockedPayment: payment,
         });
-      });
+      }, { timeout: 15_000 });
       await persistAndPublishPaymentUpdate(result.notification);
       response.status(200).json(apiSuccess({ payment: paymentDto(result.payment), approved: result.changed }));
     } catch (error) {
@@ -836,8 +837,9 @@ export function createPaymentRouter({
         return transitionPaymentInTransaction(tx, {
           paymentId, newStatus: 'REJECTED', actorUserId: request.auth!.userId,
           reason: `VENDOR_REJECTED_BANK_TRANSFER: ${parsed.data.reason}`.slice(0, 500),
+          lockedPayment: payment,
         });
-      });
+      }, { timeout: 15_000 });
       await persistAndPublishPaymentUpdate(result.notification);
       response.status(200).json(apiSuccess({ payment: paymentDto(result.payment), rejected: result.changed }));
     } catch (error) {
