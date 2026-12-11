@@ -222,7 +222,7 @@ async function redistributeRoomShares(tx: Prisma.TransactionClient, input: {
     SELECT gen_random_uuid(), ${input.roomId}::uuid, seat."seat_index", seat."user_id"::uuid,
            seat."amount_paisa", seat."status"::"room_share_status"
     FROM (VALUES ${Prisma.join(allocations.map(({ share, paymentStatus }) => Prisma.sql`
-      (${share.seatIndex}, ${share.userId}, ${share.amountPaisa}, ${paymentStatus})
+      (${share.seatIndex}::integer, ${share.userId}::uuid, ${share.amountPaisa}::integer, ${paymentStatus}::text)
     `))}) AS seat("seat_index", "user_id", "amount_paisa", "status")
     ON CONFLICT ("game_room_id", "seat_index") DO UPDATE SET
       "user_id" = EXCLUDED."user_id", "amount_paisa" = EXCLUDED."amount_paisa", "status" = EXCLUDED."status"
@@ -230,14 +230,14 @@ async function redistributeRoomShares(tx: Prisma.TransactionClient, input: {
   await tx.$executeRaw(Prisma.sql`
     UPDATE "booking_participants" AS participant SET "share_paisa" = allocation."amount_paisa"
     FROM (VALUES ${Prisma.join(allocations.map(({ share, participant }) => Prisma.sql`
-      (${participant.id}::uuid, ${share.amountPaisa})
+      (${participant.id}::uuid, ${share.amountPaisa}::integer)
     `))}) AS allocation("participant_id", "amount_paisa")
     WHERE participant."id" = allocation."participant_id"
   `);
   await tx.$executeRaw(Prisma.sql`
     UPDATE "payment_contributions" AS contribution SET "amount_due_paisa" = allocation."amount_paisa"
     FROM (VALUES ${Prisma.join(allocations.map(({ share, participant }) => Prisma.sql`
-      (${participant.contribution!.id}::uuid, ${share.amountPaisa})
+      (${participant.contribution!.id}::uuid, ${share.amountPaisa}::integer)
     `))}) AS allocation("contribution_id", "amount_paisa")
     WHERE contribution."id" = allocation."contribution_id"
   `);
@@ -248,7 +248,7 @@ async function redistributeRoomShares(tx: Prisma.TransactionClient, input: {
   if (paymentAllocations.length) await tx.$executeRaw(Prisma.sql`
     UPDATE "payments" AS payment SET "amount_paisa" = allocation."amount_paisa"
     FROM (VALUES ${Prisma.join(paymentAllocations.map(allocation => Prisma.sql`
-      (${allocation.paymentId}::uuid, ${allocation.amountPaisa})
+      (${allocation.paymentId}::uuid, ${allocation.amountPaisa}::integer)
     `))}) AS allocation("payment_id", "amount_paisa")
     WHERE payment."id" = allocation."payment_id"
   `);
