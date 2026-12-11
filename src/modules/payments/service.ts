@@ -71,6 +71,9 @@ export function paymentDto(payment: PaymentDetails, includeCheckoutUrl = false) 
     refundReference: payment.refundReference ?? null,
     receipts: payment.receipts.map(receipt => ({
       id: receipt.id,
+      fileName: receipt.fileName,
+      mimeType: receipt.mimeType,
+      sizeBytes: receipt.sizeBytes,
       status: receipt.status,
       submittedAt: receipt.submittedAt.toISOString(),
       reviewedAt: receipt.reviewedAt?.toISOString() ?? null,

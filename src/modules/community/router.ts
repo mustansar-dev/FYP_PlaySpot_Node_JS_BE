@@ -2750,6 +2750,11 @@ export function createCommunityRouter({
             status: true,
             amountPaisa: true,
             currency: true,
+            receipts: {
+              orderBy: { submittedAt: 'desc' },
+              take: 1,
+              select: { id: true, fileName: true, status: true, submittedAt: true },
+            },
           },
         });
         response.status(200).json(
