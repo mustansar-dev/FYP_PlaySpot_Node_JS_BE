@@ -38,6 +38,51 @@ interface MapsRouterOptions {
   geoapifyApiKey?: string;
 }
 
+interface GeoapifyTile {
+  body: Buffer;
+  cacheControl: string | null;
+  etag: string | null;
+}
+
+function retryDelayMs(retryAfter: string | null): number {
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds)) return Math.min(3_000, Math.max(250, seconds * 1_000));
+    const dateDelay = Date.parse(retryAfter) - Date.now();
+    if (Number.isFinite(dateDelay) && dateDelay > 0) return Math.min(3_000, dateDelay);
+  }
+  return 1_000;
+}
+
+async function fetchGeoapifyTile(url: URL, z: number, x: number, y: number): Promise<GeoapifyTile | null> {
+  let failure = 'unknown upstream response';
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const upstream = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+      const contentType = upstream.headers.get('content-type');
+      if (upstream.ok && contentType?.toLowerCase().startsWith('image/png')) {
+        return {
+          body: Buffer.from(await upstream.arrayBuffer()),
+          cacheControl: upstream.headers.get('cache-control'),
+          etag: upstream.headers.get('etag'),
+        };
+      }
+
+      failure = `HTTP ${upstream.status}, ${contentType ?? 'no content type'}`;
+      const retryable = upstream.status === 429 || upstream.status >= 500;
+      if (!retryable || attempt === 1) break;
+      await new Promise(resolve => setTimeout(resolve, retryDelayMs(upstream.headers.get('retry-after'))));
+    } catch (error) {
+      failure = error instanceof Error ? error.name : 'network error';
+      if (attempt === 1) break;
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+    }
+  }
+  // Do not log the request URL: it contains the Geoapify API key.
+  console.warn(`[maps:tile] Geoapify tile ${z}/${x}/${y} failed after retry (${failure})`);
+  return null;
+}
+
 function sendInvalid(response: Response, issues: { path: PropertyKey[]; message: string }[]) {
   response.status(400).json(apiError('VALIDATION_ERROR', 'The request is invalid.', issues.map(issue => ({
     field: issue.path.join('.'), message: issue.message,
@@ -99,24 +144,19 @@ export function createMapsRouter({ geoapifyApiKey }: MapsRouterOptions): Router 
 
     const url = new URL(`https://maps.geoapify.com/v1/tile/osm-carto/${z}/${x}/${y}.png`);
     url.searchParams.set('apiKey', geoapifyApiKey.trim());
-    try {
-      // Let Express handle the browser's conditional request against its cached tile.
-      // Forwarding If-None-Match upstream can produce a valid Geoapify 304 without a body,
-      // which this proxy previously misreported as a failed tile.
-      const upstream = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-      if (!upstream.ok || !upstream.headers.get('content-type')?.includes('image/png')) {
-        response.status(502).type('text/plain').send('Map tiles are temporarily unavailable.');
-        return;
-      }
-      response.status(200).type('image/png');
-      const cacheControl = upstream.headers.get('cache-control');
-      const etag = upstream.headers.get('etag');
-      if (cacheControl) response.setHeader('Cache-Control', cacheControl);
-      if (etag) response.setHeader('ETag', etag);
-      response.send(Buffer.from(await upstream.arrayBuffer()));
-    } catch {
+    // Geoapify can transiently return 429/5xx for tile bursts from the 5x5 map viewport.
+    // Retry once so one upstream hiccup does not leave a permanent blank tile in the map.
+    const tile = await fetchGeoapifyTile(url, z, x, y);
+    if (!tile) {
       response.status(502).type('text/plain').send('Map tiles are temporarily unavailable.');
+      return;
     }
+    // Let Express handle the browser's conditional request against its cached tile. Forwarding
+    // If-None-Match upstream can produce a 304 without a body, which previously broke <img> tiles.
+    response.status(200).type('image/png');
+    if (tile.cacheControl) response.setHeader('Cache-Control', tile.cacheControl);
+    if (tile.etag) response.setHeader('ETag', tile.etag);
+    response.send(tile.body);
   });
 
   router.get('/map/geocode', geocodeLimiter, async (request, response, next) => {
