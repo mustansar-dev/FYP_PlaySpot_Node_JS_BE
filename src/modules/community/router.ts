@@ -1873,11 +1873,18 @@ export function createCommunityRouter({
             status: count >= room.capacity ? 'FULL' : 'OPEN',
             notification,
           };
-        });
-        publish([result.notification]);
+        }, { maxWait: 10_000, timeout: 15_000 });
+        try {
+          publish([result.notification]);
+        } catch (publishError) {
+          console.error(`[community:game-room-join] Realtime notification failed: ${publishError instanceof Error ? publishError.message : 'Unknown error'}`);
+        }
         const { notification: _notification, ...body } = result;
         response.status(200).json(apiSuccess(body));
       } catch (error) {
+        if (!(error instanceof HttpError)) {
+          console.error(`[community:game-room-join] ${error instanceof Error ? error.message : 'Unknown error'}`);
+        }
         next(error);
       }
     },
